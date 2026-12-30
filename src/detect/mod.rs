@@ -1,8 +1,11 @@
 pub mod checksum;
+pub mod ner;
 pub mod patterns;
 
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
+use ner::NerBackend;
 use patterns::{default_rules, PatternRule};
 
 /// A non-overlapping sensitive span detected in a piece of text.
@@ -14,9 +17,10 @@ pub struct Detection {
     pub category: &'static str,
 }
 
-/// Ordered regex + checksum detector for PHI, PII, and secrets.
+/// Ordered regex + checksum detector for secrets, PII, and optional local NER.
 pub struct Detector {
     rules: Vec<PatternRule>,
+    ner: Option<Arc<dyn NerBackend>>,
 }
 
 impl Default for Detector {
@@ -29,11 +33,19 @@ impl Detector {
     pub fn new() -> Self {
         Self {
             rules: default_rules(),
+            ner: None,
         }
     }
 
+    /// Attaches an optional local NER backend whose spans fill in what regexes miss
+    /// (never overriding higher-priority regex/checksum matches).
+    pub fn with_ner(mut self, ner: Arc<dyn NerBackend>) -> Self {
+        self.ner = Some(ner);
+        self
+    }
+
     /// Scans `text` and returns non-overlapping detections sorted by byte offset.
-    /// Higher-priority rules win when spans overlap.
+    /// Higher-priority regex/checksum rules win when spans overlap with NER spans.
     pub fn scan(&self, text: &str) -> Vec<Detection> {
         let mut accepted: Vec<Detection> = Vec::new();
 
@@ -60,6 +72,18 @@ impl Detector {
                     rule_id: rule.rule_id,
                     category: rule.category,
                 });
+            }
+        }
+
+        if let Some(ner) = &self.ner {
+            for span in ner.scan(text) {
+                if accepted
+                    .iter()
+                    .any(|d| span.start < d.end && span.end > d.start)
+                {
+                    continue;
+                }
+                accepted.push(span);
             }
         }
 

@@ -1,8 +1,9 @@
-//! `blindfold test`: spins up a real local mock upstream and Blindfold proxy,
+//! `blindghost test`: spins up a real local mock upstream and Blindghost proxy,
 //! sends synthetic fake secrets, personal data, and normal code through the proxy
 //! over HTTP, and verifies the FULL secret value never reaches the upstream
 //! (checking for partial leaks too).
 
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
@@ -173,8 +174,8 @@ pub fn default_probes() -> Vec<Probe> {
     ]
 }
 
-/// Runs every probe over HTTP through a real local Blindfold proxy instance.
-pub async fn run_proxy_self_test() -> Vec<ProbeResult> {
+/// Runs every probe over HTTP through a real local Blindghost proxy instance.
+pub async fn run_proxy_self_test(ner_model: Option<PathBuf>) -> Vec<ProbeResult> {
     let listener = TcpListener::bind("127.0.0.1:0")
         .await
         .expect("failed to bind mock upstream");
@@ -226,6 +227,8 @@ pub async fn run_proxy_self_test() -> Vec<ProbeResult> {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         anthropic_upstream: format!("http://{upstream_addr}"),
         openai_upstream: format!("http://{upstream_addr}"),
+        gemini_upstream: format!("http://{upstream_addr}"),
+        ner_model,
     };
     let (proxy_addr, proxy_handle) = start_proxy(cfg).await.expect("failed to start proxy");
 

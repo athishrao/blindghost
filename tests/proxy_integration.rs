@@ -2,8 +2,8 @@ use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use blindfold::config::Config;
-use blindfold::proxy::{start_proxy, ProxyBody};
+use blindghost::config::Config;
+use blindghost::proxy::{start_proxy, ProxyBody};
 use hyper::body::{Body as _, Bytes, Incoming};
 use hyper::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST};
 use hyper::server::conn::http1;
@@ -120,7 +120,9 @@ async fn proxy_scrubs_anthropic_and_openai_requests_and_fixes_headers() {
     let cfg = Config {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         anthropic_upstream: upstream_url.clone(),
-        openai_upstream: upstream_url,
+        openai_upstream: upstream_url.clone(),
+        gemini_upstream: upstream_url,
+        ner_model: None,
     };
 
     let (proxy_addr, _handle) = start_proxy(cfg).await.unwrap();
@@ -193,7 +195,9 @@ async fn proxy_fails_closed_on_compressed_non_json_and_invalid_json_bodies() {
     let cfg = Config {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         anthropic_upstream: upstream_url.clone(),
-        openai_upstream: upstream_url,
+        openai_upstream: upstream_url.clone(),
+        gemini_upstream: upstream_url,
+        ner_model: None,
     };
     let (proxy_addr, _handle) = start_proxy(cfg).await.unwrap();
 

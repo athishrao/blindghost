@@ -1,12 +1,12 @@
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
-use blindfold::config::Config;
-use blindfold::detect::Detector;
-use blindfold::proxy::{start_proxy, ProxyBody};
-use blindfold::scrub::scrub_json_payload;
-use blindfold::sse::StreamRehydrator;
-use blindfold::vault::Vault;
+use blindghost::config::Config;
+use blindghost::detect::Detector;
+use blindghost::proxy::{start_proxy, ProxyBody};
+use blindghost::scrub::scrub_json_payload;
+use blindghost::sse::StreamRehydrator;
+use blindghost::vault::Vault;
 use hyper::body::{Body as _, Incoming};
 use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE, HOST};
 use hyper::server::conn::http1;
@@ -185,6 +185,8 @@ async fn bug6_non_streaming_json_reply_is_rehydrated() {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         anthropic_upstream: format!("http://{upstream_addr}"),
         openai_upstream: format!("http://{upstream_addr}"),
+        gemini_upstream: format!("http://{upstream_addr}"),
+        ner_model: None,
     };
     let (proxy_addr, _handle) = start_proxy(cfg).await.unwrap();
 

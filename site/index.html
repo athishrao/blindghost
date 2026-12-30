@@ -1,0 +1,153 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" type="image/png" href="assets/mark.png">
+  <link rel="canonical" href="https://blindghost.vectorcrux.com/">
+  <title>Blindghost: local secret &amp; PII proxy for Claude Code and Codex CLI</title>
+  <meta name="description" content="Single-binary Rust proxy that swaps secrets and PII for in-memory placeholders before requests hit the model provider, and restores them live in streaming replies.">
+  <meta property="og:title" content="Blindghost: keep secrets local while coding with AI">
+  <meta property="og:description" content="Single-binary Rust proxy for Claude Code and Codex CLI. Zero disk persistence, sub-millisecond rehydration.">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+
+<header class="nav">
+  <div class="nav-inner">
+    <a class="brand" href="#top"><img src="assets/mark.png" alt=""><span>Blindghost</span></a>
+    <nav aria-label="Main">
+      <a href="#how">How it works</a>
+      <a href="#benchmarks">Speed</a>
+      <a href="#limits">Limits</a>
+      <a href="#faq">FAQ</a>
+    </nav>
+    <a class="btn" href="#install-dialog" data-open-dialog="install-dialog">Install</a>
+  </div>
+</header>
+
+<main id="top">
+  <section class="hero">
+    <img class="float-mark" src="assets/mark.png" alt="Blindghost mascot: a friendly blindghosted ghost">
+    <h1>Nothing personal, agent.<br><span>Just what you need to know.</span></h1>
+    <p class="lede">A single Rust binary in front of <strong>Claude Code</strong> and <strong>Codex CLI</strong>. Swaps secrets for in-memory placeholders outbound, restores them live inbound.</p>
+    <div class="hero-actions">
+      <a class="btn big" href="#install-dialog" data-open-dialog="install-dialog">Install CLI</a>
+      <a class="btn big ghost" href="#how">How it works</a>
+    </div>
+
+    <figure class="demo">
+      <div class="bar"><i></i><i></i><i></i><span>outbound request · drag to compare</span></div>
+      <div class="stage">
+        <pre class="layer raw" data-lang="raw">DB_PASSWORD="correct horse battery"
+REDIS_URL=redis://:redis_pass_99@cache.internal:6379
+ANTHROPIC_KEY=sk-ant-api03-SYNTHETIC0000000000000000
+patient_ssn = "123-45-6789"
+API_KEY = os.environ["API_KEY"]</pre>
+        <pre class="layer scrubbed" data-lang="scrubbed">__PHI_a1b2c3__
+REDIS_URL=__PHI_d4e5f6__
+ANTHROPIC_KEY=__PHI_7a8b9c__
+patient_ssn = "__PHI_1f2e3d__"
+API_KEY = os.environ["API_KEY"]</pre>
+        <div class="divider"></div>
+        <span class="tag scrubbed">sent to provider</span>
+        <span class="tag raw">local</span>
+      </div>
+      <input type="range" id="slider" min="0" max="100" value="50" aria-label="Compare scrubbed payload and raw local payload">
+      <figcaption>Synthetic example. Mappings stay in memory and vanish on exit.</figcaption>
+    </figure>
+  </section>
+
+  <section class="guides" aria-label="At a glance">
+    <div class="guide-group">
+      <span class="guide-label">Stack</span>
+      <span class="chip"><b>Claude Code</b> verified</span>
+      <span class="chip"><b>Codex CLI</b> mock-tested</span>
+      <span class="chip"><b>Antigravity CLI</b> mock-tested</span>
+      <span class="chip"><b>HTTPS</b> rustls</span>
+      <span class="chip"><b>In-memory</b> zero disk</span>
+      <span class="chip"><b>Fail-closed</b> blocks unscannable bodies</span>
+    </div>
+  </section>
+
+  <section id="how">
+    <p class="eyebrow">How it works</p>
+    <h2>Four steps, zero runtime bloat</h2>
+    <ol class="steps">
+      <li><b>1</b><h3>Intercept</h3><p>Spawns an ephemeral loopback proxy and strips <code>Accept-Encoding</code>.</p></li>
+      <li><b>2</b><h3>Scrub</h3><p>Replaces API keys, <code>.env</code> secrets, DB URLs, and PII with session placeholders.</p></li>
+      <li><b>3</b><h3>Restore</h3><p>Rehydrates placeholders live across SSE streams, JSON replies, and tool calls.</p></li>
+      <li><b>4</b><h3>Block</h3><p>Rejects compressed, non-JSON, or invalid request bodies (<code>415</code> / <code>400</code>).</p></li>
+    </ol>
+  </section>
+
+  <section id="benchmarks">
+    <p class="eyebrow">Speed</p>
+    <h2>Sub-millisecond overhead</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Workload</th><th class="num">p50</th><th class="num">p95</th><th class="num">p99</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><code>small_text_stream</code> (20 deltas)</td><td class="num">40.7 µs</td><td class="num">47.3 µs</td><td class="num">49.9 µs</td></tr>
+          <tr><td><code>interleaved_blocks</code> (4×10 deltas)</td><td class="num">66.2 µs</td><td class="num">67.9 µs</td><td class="num">70.7 µs</td></tr>
+          <tr><td><code>tool_call_option_a</code> (5 KB)</td><td class="num">11.2 µs</td><td class="num">11.5 µs</td><td class="num">15.2 µs</td></tr>
+          <tr><td><code>tool_call_option_a</code> (50 KB)</td><td class="num">103.6 µs</td><td class="num">105.0 µs</td><td class="num">108.8 µs</td></tr>
+          <tr><td><code>tool_call_option_a</code> (250 KB)</td><td class="num">468.0 µs</td><td class="num">480.7 µs</td><td class="num">489.9 µs</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="limits">
+    <p class="eyebrow">Limits</p>
+    <h2>What it doesn't do</h2>
+    <ul>
+      <li><strong>Best-effort detection.</strong>Free-text names and street addresses aren't caught yet.</li>
+      <li><strong>Local transcripts stay raw.</strong>The agent still reads real values on your machine.</li>
+      <li><strong>Tool calls get real values back.</strong>Doesn't stop a prompt-injected agent from exfiltrating them.</li>
+    </ul>
+  </section>
+
+  <section id="faq">
+    <p class="eyebrow">FAQ</p>
+    <h2>Questions</h2>
+    <details><summary>Does anything touch disk?</summary><p>No. Placeholders live in memory only and drop on exit.</p></details>
+    <details><summary>Does it break Claude thinking blocks?</summary><p>No. Signed <code>thinking</code> and <code>redacted_thinking</code> blocks pass through byte-for-byte.</p></details>
+    <details><summary>License?</summary><p>MIT.</p></details>
+  </section>
+</main>
+
+<dialog id="install-dialog" class="modal" aria-labelledby="install-dialog-title">
+  <div class="modal-head">
+    <div>
+      <p class="eyebrow">Install</p>
+      <h2 id="install-dialog-title">Build &amp; run</h2>
+    </div>
+    <button class="modal-close" type="button" data-close-dialog aria-label="Close">&times;</button>
+  </div>
+  <div class="code">
+    <pre id="cmd-install" tabindex="0">cargo build --release
+./target/release/blindghost claude
+./target/release/blindghost codex
+./target/release/blindghost agy</pre>
+    <button type="button" data-copy="cmd-install">Copy</button>
+  </div>
+</dialog>
+
+<footer>
+  <div class="footer-inner">
+    <a class="brand" href="#top"><img src="assets/mark.png" alt=""><span>Blindghost</span></a>
+    <span>MIT · blindghost.vectorcrux.com</span>
+    <nav aria-label="Sections">
+      <a href="#how">How it works</a>
+      <a href="#benchmarks">Speed</a>
+      <a href="#limits">Limits</a>
+    </nav>
+  </div>
+</footer>
+
+<script type="module" src="script.js"></script>
+</body>
+</html>

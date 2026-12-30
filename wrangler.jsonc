@@ -1,0 +1,13 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "blindghost-site",
+  "compatibility_date": "2026-12-30",
+  "assets": {
+    "directory": "./site",
+    "not_found_handling": "404-page"
+  }
+  // Attach your custom domain in Cloudflare Dashboard or uncomment below:
+  // "routes": [
+  //   { "pattern": "blindghost.vectorcrux.com", "custom_domain": true }
+  // ]
+}

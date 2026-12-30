@@ -1,43 +1,99 @@
-# Blindfold
+<p align="center">
+  <img src="site/assets/mark.png" alt="Blindghost" width="160" />
+</p>
 
-A single-binary Rust local proxy that keeps secrets and personal data from reaching the model provider when using **Claude Code** or **Codex CLI**.
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
+  <img src="https://img.shields.io/badge/rust-single%20binary-orange?logo=rust" alt="Single Rust binary">
+  <img src="https://img.shields.io/badge/agents-Claude%20%7C%20Codex%20%7C%20agy-2575ff" alt="Claude Code, Codex CLI, and Antigravity CLI">
+</p>
 
-Outbound prompts, system context, tool descriptions/inputs, and metadata are replaced with session-scoped surrogates in memory (`__PHI_a1b2c3__`), and inbound SSE streams, non-streaming JSON replies, and tool calls are rehydrated before returning. Non-empty request bodies that are compressed, non-JSON, or unparseable are rejected (`415` / `400`) instead of forwarded unscanned. Empty-body requests (such as `GET`) pass through.
+# Blindghost
 
-## Try it first: `blindfold test`
+**Keep secrets local. Code with AI safely.**
 
-Runs synthetic probes over HTTP through a real local Blindfold proxy and checks that no secret fragments reach the mock upstream (and that normal code like `API_KEY = os.environ["API_KEY"]` is left alone):
+Blindghost is a single-binary Rust local proxy that sits in front of **Claude Code**, **Codex CLI**, and **Antigravity CLI (`agy`)**. It replaces API keys, `.env` passwords, connection URLs, and PII with in-memory placeholders before requests leave your machine, and restores them live in streaming replies and tool calls.
+
+Detection is best-effort, not a guarantee. See [Known Limitations](#known-limitations).
+
+## Quickstart
 
 ```bash
 cargo build --release
-./target/release/blindfold test
+
+# Run your coding CLI through an ephemeral local proxy (vault wiped on exit)
+./target/release/blindghost claude
+./target/release/blindghost codex
+./target/release/blindghost agy
+
+# Or run standalone with the local dashboard
+./target/release/blindghost proxy --bind 127.0.0.1:8787
 ```
 
-## Usage
+When running, open **`http://127.0.0.1:<port>/__blindghost/`** for the local dashboard. It shows request counts, entities caught by rule, latency, and blocked requests (**zero raw secrets logged**), plus live controls to **pause/resume scrubbing** or **allowlist exact values** for the current session.
+
+To verify what gets caught through the real proxy with synthetic probes:
 
 ```bash
-# Launch Claude Code through an ephemeral local proxy (vault wiped on exit)
-blindfold claude
-
-# Launch Codex CLI through an ephemeral local proxy (Responses API tested with mocks; not yet verified live with Codex CLI)
-blindfold codex
-
-# Or run the standalone proxy directly
-blindfold proxy --bind 127.0.0.1:8787
+./target/release/blindghost test
 ```
 
-## Limits (read before relying on this)
+## Supported Agents
 
-- **Detection is best effort.** Free-text names and street addresses are not detected.
-- **The agent still has the real values locally** and in its local session transcripts.
-- **Restored values can be used by tool calls**, so Blindfold does not stop a prompt-injected agent from sending them elsewhere.
+| Agent | Launcher | Env Var Injected | Default Upstream | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| **Claude Code** | `blindghost claude` | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Verified (1-prompt local session) |
+| **Codex CLI** | `blindghost codex` | `OPENAI_BASE_URL` | `https://api.openai.com` | Responses API mock-tested |
+| **Antigravity CLI** | `blindghost agy` | `GOOGLE_GEMINI_BASE_URL` | `https://generativelanguage.googleapis.com` | Gemini SSE mock-tested* |
 
-## Development
+\*`agy` requires `GEMINI_API_KEY` and `"modelProvider": "gemini"` in `~/.gemini/antigravity-cli/settings.json` to honor `GOOGLE_GEMINI_BASE_URL`.
+
+## Security Model
+
+- **Zero disk persistence:** The bidirectional surrogate vault (`__PHI_a1b2c3__`) lives strictly in memory and is dropped on exit.
+- **Fail-closed on unscannable bodies:** Non-empty request bodies with `Content-Encoding`, non-JSON `Content-Type`, or invalid JSON are rejected (`415` / `400`) instead of forwarded unscanned. Empty-body requests (e.g., `GET`) pass through.
+- **Live streaming & intact tool calls:** Two-layer SSE framing + sliding-window rehydration handles split tokens across chunks, interleaved blocks, non-streaming JSON replies, and JSON-escaped tool-call arguments.
+- **Signed thinking blocks preserved:** Claude `thinking` and `redacted_thinking` blocks pass through byte-for-byte.
+- **Optional local ONNX NER (`--ner-model <dir>`):** Scaffolded behind `--features ner` for free-text names and addresses.
+
+## Benchmarks
+
+### Proxy & Rehydration Overhead (release build)
+
+Measured with `cargo bench --offline`:
+
+| Workload | p50 | p95 | p99 |
+| :--- | ---: | ---: | ---: |
+| `small_text_stream` (20 deltas) | 40.7 µs | 47.3 µs | 49.9 µs |
+| `interleaved_blocks` (4×10 deltas) | 66.2 µs | 67.9 µs | 70.7 µs |
+| `tool_call_option_a` (5 KB) | 11.2 µs | 11.5 µs | 15.2 µs |
+| `tool_call_option_a` (50 KB) | 103.6 µs | 105.0 µs | 108.8 µs |
+| `tool_call_option_a` (250 KB) | 468.0 µs | 480.7 µs | 489.9 µs |
+
+### Detection Speed (200 Nemotron-PII docs, CPU)
+
+| Mode | p50 / doc | p95 / doc | ms / 1K chars | Model size |
+| :--- | ---: | ---: | ---: | ---: |
+| **Regex-only (default)** | **0.015 ms** | **0.058 ms** | **0.017 ms** | 0 MB |
+| `distilbert-base-cased` INT8 ONNX (CPU) | 163.2 ms | 431.5 ms | 194.2 ms | 65.6 MB |
+
+## Known Limitations
+
+- **Detection is best effort.** Without a fine-tuned NER model, free-text person names, street addresses, and unprefixed secrets are not detected.
+- **Local transcripts stay raw.** The coding agent reads the real values on your machine and stores them in its local session transcripts.
+- **Tool calls receive restored values.** Blindghost keeps secrets off the provider API, not away from a prompt-injected agent that runs a shell command.
+
+## Contributing
+
+Issues and pull requests are welcome. Before opening a PR, run:
 
 ```bash
 cargo test --offline
-cargo bench --offline
 cargo build --release --offline
 ```
 
+Use synthetic values in tests and bug reports—never real keys or personal data. The static site lives in `site/` and needs no build step.
 
+## License
+
+[MIT](LICENSE)

@@ -1,10 +1,13 @@
 [package]
-name = "blindfold"
+name = "blindghost"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
 description = "Zero-dependency local PHI/PII/secret scrubber proxy for AI coding agents"
-homepage = "https://blindfold.vectorcrux.com"
+homepage = "https://blindghost.vectorcrux.com"
+
+[features]
+ner = []
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }

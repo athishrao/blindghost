@@ -1,6 +1,8 @@
 pub mod config;
+pub mod dashboard;
 pub mod detect;
 pub mod proxy;
+pub mod scan;
 pub mod scrub;
 pub mod selftest;
 pub mod sse;

@@ -30,12 +30,14 @@ impl ScrubReport {
     }
 }
 
-/// Scans `text` and replaces detected secrets/PII with session surrogates.
-pub fn scrub_text(
+/// Scans `text` and replaces detected secrets/PII with session surrogates,
+/// skipping any exact values present in `allowlist`.
+pub fn scrub_text_with_allowlist(
     text: &str,
     detector: &Detector,
     vault: &mut Vault,
     report: &mut ScrubReport,
+    allowlist: &[String],
 ) -> String {
     let detections = detector.scan(text);
     if detections.is_empty() {
@@ -51,14 +53,30 @@ pub fn scrub_text(
         }
         out.push_str(&text[cursor..d.start]);
         let original = &text[d.start..d.end];
-        let surrogate = vault.tokenize(original);
-        out.push_str(&surrogate);
-        report.record(d.rule_id);
+        if !allowlist.is_empty() && allowlist.iter().any(|a| a == original || original.contains(a.as_str()) && a.len() >= 4 && a == original.trim()) {
+            out.push_str(original);
+        } else if !allowlist.is_empty() && allowlist.iter().any(|a| !a.is_empty() && original.ends_with(a.as_str())) {
+            out.push_str(original);
+        } else {
+            let surrogate = vault.tokenize(original);
+            out.push_str(&surrogate);
+            report.record(d.rule_id);
+        }
         cursor = d.end;
     }
 
     out.push_str(&text[cursor..]);
     out
+}
+
+/// Scans `text` and replaces detected secrets/PII with session surrogates.
+pub fn scrub_text(
+    text: &str,
+    detector: &Detector,
+    vault: &mut Vault,
+    report: &mut ScrubReport,
+) -> String {
+    scrub_text_with_allowlist(text, detector, vault, report, &[])
 }
 
 /// Scrubs sensitive values inside an Anthropic or OpenAI-compatible JSON request body.
@@ -67,13 +85,40 @@ pub fn scrub_json_payload(
     detector: &Detector,
     vault: &mut Vault,
 ) -> ScrubReport {
+    scrub_json_payload_with_allowlist(value, detector, vault, &[])
+}
+
+/// Scrubs sensitive values inside a JSON request body while skipping allowlisted values.
+pub fn scrub_json_payload_with_allowlist(
+    value: &mut Value,
+    detector: &Detector,
+    vault: &mut Vault,
+    allowlist: &[String],
+) -> ScrubReport {
     let mut report = ScrubReport::default();
 
     if let Value::Object(map) = value {
-        for key in ["system", "instructions", "input", "messages", "tools", "metadata"] {
+        for key in [
+            "system",
+            "systemInstruction",
+            "instructions",
+            "input",
+            "messages",
+            "contents",
+            "tools",
+            "metadata",
+        ] {
             if let Some(field) = map.get_mut(key) {
                 let inside_tool = key == "metadata";
-                scrub_value_recursive(field, detector, vault, &mut report, true, inside_tool);
+                scrub_value_recursive(
+                    field,
+                    detector,
+                    vault,
+                    &mut report,
+                    true,
+                    inside_tool,
+                    allowlist,
+                );
             }
         }
     }
@@ -88,11 +133,13 @@ fn scrub_value_recursive(
     report: &mut ScrubReport,
     scrub_string: bool,
     inside_tool_payload: bool,
+    allowlist: &[String],
 ) {
     match value {
         Value::String(s) => {
             if scrub_string {
-                let scrubbed = scrub_text(s, detector, vault, report);
+                let scrubbed =
+                    scrub_text_with_allowlist(s, detector, vault, report, allowlist);
                 if scrubbed != *s {
                     *s = scrubbed;
                 }
@@ -100,7 +147,15 @@ fn scrub_value_recursive(
         }
         Value::Array(items) => {
             for item in items {
-                scrub_value_recursive(item, detector, vault, report, scrub_string, inside_tool_payload);
+                scrub_value_recursive(
+                    item,
+                    detector,
+                    vault,
+                    report,
+                    scrub_string,
+                    inside_tool_payload,
+                    allowlist,
+                );
             }
         }
         Value::Object(map) => {
@@ -127,7 +182,15 @@ fn scrub_value_recursive(
                 let child_inside_tool = inside_tool_payload
                     || (is_protocol_tool_obj && matches!(k.as_str(), "input" | "arguments"));
                 let child_scrub = scrub_string || is_content_key(k) || child_inside_tool;
-                scrub_value_recursive(v, detector, vault, report, child_scrub, child_inside_tool);
+                scrub_value_recursive(
+                    v,
+                    detector,
+                    vault,
+                    report,
+                    child_scrub,
+                    child_inside_tool,
+                    allowlist,
+                );
             }
         }
         _ => {}

@@ -243,6 +243,11 @@ impl StreamRehydrator {
             return self.process_openai_event(&mut json, &prefix_lines, line_sep, delim, vault);
         }
 
+        // Dispatch Gemini streaming chunks by `candidates[]`.
+        if json.get("candidates").is_some() {
+            return self.process_gemini_event(&mut json, &prefix_lines, line_sep, delim, vault);
+        }
+
         raw_event.to_string()
     }
 
@@ -475,6 +480,72 @@ impl StreamRehydrator {
                 format_sse_event(prefix_lines, &serialized, line_sep, delim)
             }
         }
+    }
+
+    fn process_gemini_event(
+        &mut self,
+        json: &mut Value,
+        prefix_lines: &[&str],
+        line_sep: &str,
+        delim: &str,
+        vault: &Vault,
+    ) -> String {
+        if let Some(candidates) = json.get_mut("candidates").and_then(Value::as_array_mut) {
+            for (fallback_idx, cand) in candidates.iter_mut().enumerate() {
+                let cand_idx = cand
+                    .get("index")
+                    .and_then(Value::as_u64)
+                    .map(|n| n as usize)
+                    .unwrap_or(fallback_idx);
+                let has_finish = cand
+                    .get("finishReason")
+                    .and_then(Value::as_str)
+                    .is_some();
+
+                if let Some(parts) = cand
+                    .get_mut("content")
+                    .and_then(|c| c.get_mut("parts"))
+                    .and_then(Value::as_array_mut)
+                {
+                    for part in parts.iter_mut() {
+                        if let Some(text) = part.get("text").and_then(Value::as_str) {
+                            let key = (self.request_id.clone(), cand_idx);
+                            let mut emitted = self
+                                .text_states
+                                .entry(key.clone())
+                                .or_default()
+                                .push(text, vault);
+                            if has_finish {
+                                if let Some(state) = self.text_states.get_mut(&key) {
+                                    emitted.push_str(&state.flush());
+                                }
+                            }
+                            part["text"] = Value::String(emitted);
+                        }
+                        if let Some(args) = part
+                            .get_mut("functionCall")
+                            .and_then(|fc| fc.get_mut("args"))
+                        {
+                            crate::tool_calls::rehydrate_json_strings(args, vault);
+                        }
+                    }
+                } else if has_finish {
+                    let key = (self.request_id.clone(), cand_idx);
+                    if let Some(state) = self.text_states.get_mut(&key) {
+                        let flushed = state.flush();
+                        if !flushed.is_empty() {
+                            cand["content"] = json!({
+                                "role": "model",
+                                "parts": [{ "text": flushed }]
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        let serialized = serde_json::to_string(json).unwrap_or_default();
+        format_sse_event(prefix_lines, &serialized, line_sep, delim)
     }
 
     fn process_openai_event(

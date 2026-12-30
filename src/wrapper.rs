@@ -1,4 +1,4 @@
-//! One-command CLI launchers (`blindfold claude`, `blindfold codex`).
+//! One-command CLI launchers (`blindghost claude`, `blindghost codex`).
 //!
 //! Spawns an ephemeral local proxy on `127.0.0.1:0`, injects the matching
 //! base URL environment variable (`ANTHROPIC_BASE_URL` or `OPENAI_BASE_URL`),
@@ -15,6 +15,7 @@ use crate::proxy::start_proxy;
 pub enum AgentKind {
     Claude,
     Codex,
+    Agy,
 }
 
 impl AgentKind {
@@ -22,6 +23,7 @@ impl AgentKind {
         match self {
             AgentKind::Claude => "claude",
             AgentKind::Codex => "codex",
+            AgentKind::Agy => "agy",
         }
     }
 
@@ -29,6 +31,7 @@ impl AgentKind {
         match self {
             AgentKind::Claude => "ANTHROPIC_BASE_URL",
             AgentKind::Codex => "OPENAI_BASE_URL",
+            AgentKind::Agy => "GOOGLE_GEMINI_BASE_URL",
         }
     }
 }
@@ -46,6 +49,7 @@ pub async fn run_wrapped_command(
         .map_err(|e| io::Error::new(io::ErrorKind::Other, e.to_string()))?;
 
     let proxy_url = format!("http://{proxy_addr}");
+    eprintln!("blindghost dashboard: {proxy_url}/__blindghost/");
     let status = Command::new(binary)
         .args(args)
         .env(env_var, &proxy_url)
@@ -60,7 +64,7 @@ pub async fn run_wrapped_command(
     Ok(ExitCode::from(code))
 }
 
-/// Convenience wrapper for `blindfold claude` and `blindfold codex`.
+/// Convenience wrapper for `blindghost claude` and `blindghost codex`.
 pub async fn run_agent(agent: AgentKind, config: Config, args: &[String]) -> io::Result<ExitCode> {
     run_wrapped_command(config, agent.env_var(), agent.binary_name(), args).await
 }

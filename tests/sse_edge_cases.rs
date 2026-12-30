@@ -1,5 +1,5 @@
-use blindfold::sse::{trailing_sentinel_prefix_len, SlidingRehydrator, SseFramer, StreamRehydrator};
-use blindfold::vault::Vault;
+use blindghost::sse::{trailing_sentinel_prefix_len, SlidingRehydrator, SseFramer, StreamRehydrator};
+use blindghost::vault::Vault;
 use serde_json::Value;
 
 fn collect_anthropic_text_by_index(sse_bytes: &[u8]) -> std::collections::BTreeMap<usize, String> {

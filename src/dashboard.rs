@@ -1,0 +1,370 @@
+//! Embedded zero-dependency local dashboard served at `/__blindghost/`.
+//!
+//! Styled identically to `site/style.css` (dark editorial theme + blindghosted
+//! ghost mascot). By default shows **zero raw secrets**: only aggregate counts,
+//! rule IDs, request latency, blocked requests, and session controls
+//! (passthrough toggle + session allowlist to unhide specific strings).
+
+use std::collections::{BTreeMap, VecDeque};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use hyper::header::{CONTENT_LENGTH, CONTENT_TYPE};
+use hyper::{Method, Response, StatusCode};
+use serde_json::{json, Value};
+
+use crate::proxy::ProxyBody;
+
+const MAX_RECENT_EVENTS: usize = 50;
+const MARK_PNG: &[u8] = include_bytes!("../site/assets/mark.png");
+
+#[derive(Debug, Clone)]
+pub struct RequestEvent {
+    pub id: String,
+    pub timestamp_ms: u64,
+    pub provider: String,
+    pub path: String,
+    pub status: String,
+    pub replacements: usize,
+    pub latency_ms: f64,
+}
+
+#[derive(Debug, Default)]
+pub struct SessionStats {
+    pub total_requests: usize,
+    pub blocked_requests: usize,
+    pub total_replacements: usize,
+    pub counts_by_rule: BTreeMap<String, usize>,
+    pub recent: VecDeque<RequestEvent>,
+}
+
+impl SessionStats {
+    pub fn record_forwarded(
+        &mut self,
+        id: String,
+        provider: &str,
+        path: &str,
+        counts: &BTreeMap<&'static str, usize>,
+        replacements: usize,
+        latency_ms: f64,
+        passthrough: bool,
+    ) {
+        self.total_requests += 1;
+        self.total_replacements += replacements;
+        for (&rule, &n) in counts {
+            *self.counts_by_rule.entry(rule.to_string()).or_insert(0) += n;
+        }
+        let status = if passthrough {
+            "passthrough"
+        } else if replacements > 0 {
+            "scrubbed"
+        } else {
+            "clean"
+        };
+        self.push_event(RequestEvent {
+            id,
+            timestamp_ms: now_ms(),
+            provider: provider.to_string(),
+            path: path.to_string(),
+            status: status.to_string(),
+            replacements,
+            latency_ms,
+        });
+    }
+
+    pub fn record_blocked(&mut self, id: String, provider: &str, path: &str, reason: &str) {
+        self.total_requests += 1;
+        self.blocked_requests += 1;
+        self.push_event(RequestEvent {
+            id,
+            timestamp_ms: now_ms(),
+            provider: provider.to_string(),
+            path: path.to_string(),
+            status: format!("blocked ({reason})"),
+            replacements: 0,
+            latency_ms: 0.0,
+        });
+    }
+
+    fn push_event(&mut self, event: RequestEvent) {
+        if self.recent.len() >= MAX_RECENT_EVENTS {
+            self.recent.pop_back();
+        }
+        self.recent.push_front(event);
+    }
+
+    pub fn to_json(&self, vault_entries: usize, passthrough: bool, allowlist: &[String]) -> Value {
+        let recent: Vec<Value> = self
+            .recent
+            .iter()
+            .map(|e| {
+                json!({
+                    "id": e.id,
+                    "timestamp_ms": e.timestamp_ms,
+                    "provider": e.provider,
+                    "path": e.path,
+                    "status": e.status,
+                    "replacements": e.replacements,
+                    "latency_ms": (e.latency_ms * 100.0).round() / 100.0,
+                })
+            })
+            .collect();
+
+        json!({
+            "version": crate::VERSION,
+            "total_requests": self.total_requests,
+            "blocked_requests": self.blocked_requests,
+            "total_replacements": self.total_replacements,
+            "vault_entries": vault_entries,
+            "passthrough": passthrough,
+            "allowlist_count": allowlist.len(),
+            "allowlist": allowlist,
+            "counts_by_rule": self.counts_by_rule,
+            "recent": recent,
+        })
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+pub fn json_response(status: StatusCode, body: Value) -> Response<ProxyBody> {
+    let bytes = serde_json::to_vec(&body).unwrap_or_else(|_| b"{}".to_vec());
+    Response::builder()
+        .status(status)
+        .header(CONTENT_TYPE, "application/json")
+        .header(CONTENT_LENGTH, bytes.len().to_string())
+        .body(ProxyBody::from_vec(bytes))
+        .unwrap()
+}
+
+pub fn html_response() -> Response<ProxyBody> {
+    let bytes = DASHBOARD_HTML.as_bytes();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(CONTENT_LENGTH, bytes.len().to_string())
+        .body(ProxyBody::from_vec(bytes.to_vec()))
+        .unwrap()
+}
+
+pub fn mark_response() -> Response<ProxyBody> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, "image/png")
+        .header(CONTENT_LENGTH, MARK_PNG.len().to_string())
+        .body(ProxyBody::from_vec(MARK_PNG.to_vec()))
+        .unwrap()
+}
+
+pub fn is_dashboard_path(path: &str) -> bool {
+    path == "/__blindghost" || path.starts_with("/__blindghost/")
+}
+
+pub fn handle_dashboard_static(method: &Method, path: &str) -> Option<Response<ProxyBody>> {
+    if method != Method::GET {
+        return None;
+    }
+    match path {
+        "/__blindghost" | "/__blindghost/" => Some(html_response()),
+        "/__blindghost/mark.png" => Some(mark_response()),
+        _ => None,
+    }
+}
+
+const DASHBOARD_HTML: &str = r#"<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="icon" type="image/png" href="/__blindghost/mark.png">
+  <title>Blindghost · Local Dashboard</title>
+  <style>
+    :root {
+      --bg: #101014; --surface: #17171f; --surface-2: #1f1f2a; --border: #2c2c3a;
+      --text: #f3f3f7; --muted: #a1a1b5; --accent: #2575ff; --accent-dim: rgba(37,117,255,.16);
+      --mint: #3dd6a3; --amber: #f5b942; --red: #ff5c72;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
+      --radius: 14px;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans); line-height: 1.5; -webkit-font-smoothing: antialiased; }
+    .nav { position: sticky; top: 0; background: rgba(16,16,20,.9); backdrop-filter: blur(10px); border-bottom: 1px solid var(--border); }
+    .nav-inner, main { max-width: 1080px; margin: 0 auto; padding-inline: 1.5rem; }
+    .nav-inner { display: flex; align-items: center; gap: 0.75rem; min-height: 60px; }
+    .brand { display: inline-flex; align-items: center; gap: 0.55rem; font-weight: 700; font-size: 1.05rem; letter-spacing: -0.02em; }
+    .brand img { width: 32px; height: 32px; border-radius: 8px; }
+    .pill { margin-left: auto; display: inline-flex; align-items: center; gap: 0.4rem; padding: 0.25rem 0.65rem; border-radius: 999px; font-family: var(--mono); font-size: 0.75rem; border: 1px solid var(--border); background: var(--surface); color: var(--mint); }
+    .pill.off { color: var(--amber); border-color: rgba(245,185,66,.4); }
+    main { padding-block: 2rem 4rem; display: flex; flex-direction: column; gap: 1.5rem; }
+    .grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1rem; }
+    .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 1.1rem 1.2rem; }
+    .label { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.1em; color: var(--muted); font-weight: 700; }
+    .value { font-size: 1.9rem; font-weight: 700; font-family: var(--mono); margin-top: 0.2rem; letter-spacing: -0.03em; }
+    .value.mint { color: var(--mint); } .value.red { color: var(--red); } .value.accent { color: var(--accent); }
+    .two-col { display: grid; grid-template-columns: 1.2fr 1fr; gap: 1rem; }
+    h2 { margin: 0 0 0.75rem; font-size: 0.95rem; letter-spacing: -0.01em; display: flex; align-items: center; justify-content: space-between; }
+    .btn { padding: 0.45rem 0.9rem; border-radius: 9px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); font: inherit; font-size: 0.84rem; font-weight: 600; cursor: pointer; }
+    .btn:hover { border-color: var(--accent); }
+    .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+    .btn.warn { background: rgba(245,185,66,.14); border-color: rgba(245,185,66,.45); color: var(--amber); }
+    .row { display: flex; gap: 0.5rem; margin-bottom: 0.75rem; }
+    input[type="text"] { flex: 1; background: #111117; border: 1px solid var(--border); border-radius: 9px; color: var(--text); padding: 0.45rem 0.75rem; font-family: var(--mono); font-size: 0.84rem; }
+    .chips { display: flex; flex-wrap: wrap; gap: 0.4rem; }
+    .chip { display: inline-flex; align-items: center; gap: 0.4rem; padding: 0.2rem 0.6rem; border-radius: 999px; background: #111117; border: 1px solid var(--border); font-family: var(--mono); font-size: 0.78rem; color: #dcdce8; }
+    .chip button { background: none; border: 0; color: var(--muted); cursor: pointer; font-size: 0.95rem; padding: 0; line-height: 1; }
+    .chip button:hover { color: var(--red); }
+    table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
+    th, td { padding: 0.55rem 0.65rem; text-align: left; border-bottom: 1px solid var(--border); }
+    th { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.08em; color: var(--muted); }
+    tr:last-child td { border-bottom: 0; }
+    .mono { font-family: var(--mono); }
+    .badge { padding: 0.15rem 0.5rem; border-radius: 999px; font-family: var(--mono); font-size: 0.74rem; }
+    .b-scrubbed { background: rgba(61,214,163,.14); color: var(--mint); }
+    .b-clean { background: var(--surface-2); color: var(--muted); }
+    .b-passthrough { background: rgba(245,185,66,.16); color: var(--amber); }
+    .b-blocked { background: rgba(255,92,114,.16); color: var(--red); }
+    .muted { color: var(--muted); font-size: 0.85rem; }
+    @media (max-width: 820px) { .grid { grid-template-columns: repeat(2, 1fr); } .two-col { grid-template-columns: 1fr; } }
+  </style>
+</head>
+<body>
+  <header class="nav">
+    <div class="nav-inner">
+      <div class="brand"><img src="/__blindghost/mark.png" alt=""><span>Blindghost</span></div>
+      <span class="muted mono" id="ver"></span>
+      <span class="pill" id="mode-pill">● scrubbing active</span>
+    </div>
+  </header>
+
+  <main>
+    <section class="grid">
+      <div class="card"><div class="label">Requests</div><div class="value" id="stat-req">0</div></div>
+      <div class="card"><div class="label">Replaced</div><div class="value mint" id="stat-rep">0</div></div>
+      <div class="card"><div class="label">Vault entries</div><div class="value accent" id="stat-vault">0</div></div>
+      <div class="card"><div class="label">Blocked</div><div class="value red" id="stat-blk">0</div></div>
+    </section>
+
+    <section class="two-col">
+      <div class="card">
+        <h2>Session controls <button class="btn" id="toggle-pt">Pause scrubbing</button></h2>
+        <div class="muted" style="margin-bottom:.75rem">Allowlist exact values to leave unhidden for this session only (in memory, wiped on exit).</div>
+        <form class="row" id="allow-form">
+          <input type="text" id="allow-input" placeholder="e.g. dev@example.test or fake_key_123" autocomplete="off">
+          <button class="btn primary" type="submit">Allow</button>
+        </form>
+        <div class="chips" id="allow-list"></div>
+      </div>
+
+      <div class="card">
+        <h2>Caught by rule</h2>
+        <table id="rules-table"><thead><tr><th>Rule</th><th style="text-align:right">Count</th></tr></thead><tbody></tbody></table>
+      </div>
+    </section>
+
+    <section class="card">
+      <h2>Recent requests <span class="muted mono">zero raw content logged</span></h2>
+      <div style="overflow-x:auto">
+        <table id="recent-table">
+          <thead><tr><th>ID</th><th>Provider</th><th>Path</th><th>Status</th><th style="text-align:right">Replaced</th><th style="text-align:right">Latency</th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <script>
+    const el = id => document.getElementById(id);
+    const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+
+    async function refresh() {
+      try {
+        const res = await fetch('/__blindghost/api/status');
+        const d = await res.json();
+        el('ver').textContent = 'v' + d.version;
+        el('stat-req').textContent = d.total_requests;
+        el('stat-rep').textContent = d.total_replacements;
+        el('stat-vault').textContent = d.vault_entries;
+        el('stat-blk').textContent = d.blocked_requests;
+
+        const pill = el('mode-pill');
+        const btn = el('toggle-pt');
+        if (d.passthrough) {
+          pill.textContent = '● passthrough (paused)';
+          pill.className = 'pill off';
+          btn.textContent = 'Resume scrubbing';
+          btn.className = 'btn primary';
+        } else {
+          pill.textContent = '● scrubbing active';
+          pill.className = 'pill';
+          btn.textContent = 'Pause scrubbing';
+          btn.className = 'btn warn';
+        }
+
+        const allow = el('allow-list');
+        allow.innerHTML = d.allowlist.length
+          ? d.allowlist.map(v => `<span class="chip">${esc(v)} <button title="Remove" data-rm="${esc(v)}">&times;</button></span>`).join('')
+          : '<span class="muted">None</span>';
+        allow.querySelectorAll('[data-rm]').forEach(b => b.onclick = () => updateAllow('remove', b.dataset.rm));
+
+        const rb = el('rules-table').querySelector('tbody');
+        const entries = Object.entries(d.counts_by_rule).sort((a,b) => b[1]-a[1]);
+        rb.innerHTML = entries.length
+          ? entries.map(([k,v]) => `<tr><td class="mono">${esc(k)}</td><td class="mono" style="text-align:right">${v}</td></tr>`).join('')
+          : '<tr><td colspan="2" class="muted">No entities replaced yet.</td></tr>';
+
+        const tb = el('recent-table').querySelector('tbody');
+        tb.innerHTML = d.recent.length
+          ? d.recent.map(r => {
+              const cls = r.status.startsWith('blocked') ? 'b-blocked' : ('b-' + r.status);
+              return `<tr>
+                <td class="mono muted">${esc(r.id)}</td>
+                <td>${esc(r.provider)}</td>
+                <td class="mono">${esc(r.path)}</td>
+                <td><span class="badge ${cls}">${esc(r.status)}</span></td>
+                <td class="mono" style="text-align:right">${r.replacements}</td>
+                <td class="mono" style="text-align:right">${r.latency_ms.toFixed(2)} ms</td>
+              </tr>`;
+            }).join('')
+          : '<tr><td colspan="6" class="muted">Waiting for requests…</td></tr>';
+      } catch {}
+    }
+
+    async function updateAllow(action, value) {
+      await fetch('/__blindghost/api/allowlist', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ action, value })
+      });
+      refresh();
+    }
+
+    el('toggle-pt').onclick = async () => {
+      const paused = el('mode-pill').classList.contains('off');
+      await fetch('/__blindghost/api/passthrough', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ passthrough: !paused })
+      });
+      refresh();
+    };
+
+    el('allow-form').onsubmit = e => {
+      e.preventDefault();
+      const input = el('allow-input');
+      const v = input.value.trim();
+      if (!v) return;
+      input.value = '';
+      updateAllow('add', v);
+    };
+
+    refresh();
+    setInterval(refresh, 1500);
+  </script>
+</body>
+</html>
+"#;

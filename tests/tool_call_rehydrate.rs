@@ -1,5 +1,5 @@
-use blindfold::tool_calls::{rehydrate_tool_json, ToolCallBuffer};
-use blindfold::vault::Vault;
+use blindghost::tool_calls::{rehydrate_tool_json, ToolCallBuffer};
+use blindghost::vault::Vault;
 use serde_json::Value;
 
 #[test]

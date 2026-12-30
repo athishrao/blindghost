@@ -8,9 +8,10 @@
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::Instant;
 
 use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
 use hyper::header::{
@@ -30,8 +31,12 @@ use tokio::task::JoinHandle;
 use tokio_rustls::TlsConnector;
 
 use crate::config::Config;
+use crate::dashboard::{
+    handle_dashboard_static, is_dashboard_path, json_response, SessionStats,
+};
+use crate::detect::ner::{load_ner_backend, NerError};
 use crate::detect::Detector;
-use crate::scrub::scrub_json_payload;
+use crate::scrub::{scrub_json_payload_with_allowlist, ScrubReport};
 use crate::sse::StreamRehydrator;
 use crate::vault::Vault;
 
@@ -43,6 +48,8 @@ pub enum ProxyError {
     InvalidUpstream(String),
     #[error("invalid TLS server name '{0}'")]
     InvalidServerName(String),
+    #[error("NER model error: {0}")]
+    Ner(#[from] NerError),
     #[error("blocked compressed request body (Content-Encoding: {0})")]
     CompressedRequestBlocked(String),
     #[error("blocked non-JSON request body (Content-Type: {0})")]
@@ -72,12 +79,21 @@ pub struct ProxyState {
     pub config: Config,
     pub detector: Detector,
     pub vault: Arc<Mutex<Vault>>,
+    pub stats: Mutex<SessionStats>,
+    pub allowlist: Mutex<Vec<String>>,
+    pub passthrough: AtomicBool,
     pub tls_connector: TlsConnector,
     pub next_request_id: AtomicU64,
 }
 
 impl ProxyState {
-    pub fn new(config: Config) -> Self {
+    pub fn new(config: Config) -> Result<Self, ProxyError> {
+        let mut detector = Detector::new();
+        if let Some(dir) = &config.ner_model {
+            let backend = load_ner_backend(dir)?;
+            detector = detector.with_ner(Arc::from(backend));
+        }
+
         let mut root_store = RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         let provider = Arc::new(rustls::crypto::ring::default_provider());
@@ -87,13 +103,16 @@ impl ProxyState {
             .with_root_certificates(root_store)
             .with_no_client_auth();
 
-        Self {
+        Ok(Self {
             config,
-            detector: Detector::new(),
+            detector,
             vault: Arc::new(Mutex::new(Vault::new())),
+            stats: Mutex::new(SessionStats::default()),
+            allowlist: Mutex::new(Vec::new()),
+            passthrough: AtomicBool::new(false),
             tls_connector: TlsConnector::from(Arc::new(tls_config)),
             next_request_id: AtomicU64::new(1),
-        }
+        })
     }
 
     fn next_req_id(&self) -> String {
@@ -167,7 +186,7 @@ impl Body for ProxyBody {
 pub async fn start_proxy(config: Config) -> Result<(SocketAddr, JoinHandle<()>), ProxyError> {
     let listener = TcpListener::bind(config.bind_addr).await?;
     let local_addr = listener.local_addr()?;
-    let state = Arc::new(ProxyState::new(config));
+    let state = Arc::new(ProxyState::new(config)?);
 
     let handle = tokio::spawn(async move {
         loop {
@@ -190,16 +209,93 @@ pub async fn start_proxy(config: Config) -> Result<(SocketAddr, JoinHandle<()>),
     Ok((local_addr, handle))
 }
 
+async fn handle_dashboard(
+    req: Request<Incoming>,
+    state: Arc<ProxyState>,
+) -> Response<ProxyBody> {
+    let path = req.uri().path().to_string();
+    let method = req.method().clone();
+
+    if let Some(resp) = handle_dashboard_static(&method, &path) {
+        return resp;
+    }
+
+    match (method, path.as_str()) {
+        (hyper::Method::GET, "/__blindghost/api/status") => {
+            let vault_len = state.vault.lock().expect("vault poisoned").len();
+            let passthrough = state.passthrough.load(Ordering::Relaxed);
+            let allowlist = state.allowlist.lock().expect("allowlist poisoned").clone();
+            let body = state
+                .stats
+                .lock()
+                .expect("stats poisoned")
+                .to_json(vault_len, passthrough, &allowlist);
+            json_response(StatusCode::OK, body)
+        }
+        (hyper::Method::POST, "/__blindghost/api/passthrough") => {
+            let bytes = collect_body(req.into_body()).await.unwrap_or_default();
+            if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                if let Some(pt) = v.get("passthrough").and_then(Value::as_bool) {
+                    state.passthrough.store(pt, Ordering::Relaxed);
+                    return json_response(
+                        StatusCode::OK,
+                        serde_json::json!({ "passthrough": pt }),
+                    );
+                }
+            }
+            json_response(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": "expected {\"passthrough\": bool}" }),
+            )
+        }
+        (hyper::Method::POST, "/__blindghost/api/allowlist") => {
+            let bytes = collect_body(req.into_body()).await.unwrap_or_default();
+            if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                let action = v.get("action").and_then(Value::as_str).unwrap_or("");
+                let value = v.get("value").and_then(Value::as_str).unwrap_or("").trim();
+                let mut list = state.allowlist.lock().expect("allowlist poisoned");
+                match action {
+                    "add" if !value.is_empty() => {
+                        if !list.iter().any(|x| x == value) {
+                            list.push(value.to_string());
+                        }
+                    }
+                    "remove" => {
+                        list.retain(|x| x != value);
+                    }
+                    _ => {}
+                }
+                return json_response(
+                    StatusCode::OK,
+                    serde_json::json!({ "allowlist": list.clone() }),
+                );
+            }
+            json_response(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": "expected {\"action\":\"add|remove\",\"value\":\"...\"}" }),
+            )
+        }
+        _ => json_response(
+            StatusCode::NOT_FOUND,
+            serde_json::json!({ "error": "not found" }),
+        ),
+    }
+}
+
 async fn handle_request(
     req: Request<Incoming>,
     state: Arc<ProxyState>,
 ) -> Result<Response<ProxyBody>, Infallible> {
+    if is_dashboard_path(req.uri().path()) {
+        return Ok(handle_dashboard(req, state).await);
+    }
+
     match forward_request(req, state).await {
         Ok(resp) => Ok(resp),
         Err(err) => {
             let status = err.status_code();
             let body = serde_json::json!({
-                "error": "blindfold_proxy_error",
+                "error": "blindghost_proxy_error",
                 "message": err.to_string(),
             })
             .to_string();
@@ -222,6 +318,11 @@ pub fn resolve_upstream<'a>(config: &'a Config, path_and_query: &'a str) -> (&'a
     } else if let Some(rest) = path_and_query.strip_prefix("/openai") {
         let forwarded = if rest.is_empty() { "/" } else { rest };
         (&config.openai_upstream, forwarded)
+    } else if let Some(rest) = path_and_query.strip_prefix("/gemini") {
+        let forwarded = if rest.is_empty() { "/" } else { rest };
+        (&config.gemini_upstream, forwarded)
+    } else if path_and_query.starts_with("/v1beta/") || path_and_query.starts_with("/v1alpha/") {
+        (&config.gemini_upstream, path_and_query)
     } else if path_and_query.starts_with("/v1/chat/completions")
         || path_and_query.starts_with("/v1/responses")
     {
@@ -301,13 +402,28 @@ async fn forward_request(
         .unwrap_or_else(|| if scheme == "https" { 443 } else { 80 });
 
     let req_id = state.next_req_id();
+    let provider_name = if upstream_base == state.config.gemini_upstream {
+        "gemini"
+    } else if upstream_base == state.config.openai_upstream {
+        "openai"
+    } else {
+        "anthropic"
+    };
     let mut body_bytes = collect_body(incoming_body).await?;
     let mut modified = false;
+    let passthrough = state.passthrough.load(Ordering::Relaxed);
+    let mut scrub_report = ScrubReport::default();
+    let scrub_start = Instant::now();
 
-    // Fail closed on any non-empty body we cannot inspect.
-    if !body_bytes.is_empty() {
+    // Fail closed on any non-empty body we cannot inspect (unless passthrough is active).
+    if !body_bytes.is_empty() && !passthrough {
         if let Some(enc) = parts.headers.get(CONTENT_ENCODING) {
             let val = enc.to_str().unwrap_or("<binary>").to_string();
+            state
+                .stats
+                .lock()
+                .expect("stats poisoned")
+                .record_blocked(req_id, provider_name, forwarded_path, "compressed");
             return Err(ProxyError::CompressedRequestBlocked(val));
         }
 
@@ -317,6 +433,11 @@ async fn forward_request(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         if !content_type.to_ascii_lowercase().contains("application/json") {
+            state
+                .stats
+                .lock()
+                .expect("stats poisoned")
+                .record_blocked(req_id, provider_name, forwarded_path, "non-json");
             return Err(ProxyError::NonJsonRequestBlocked(
                 if content_type.is_empty() {
                     "<missing>".to_string()
@@ -326,19 +447,36 @@ async fn forward_request(
             ));
         }
 
-        let mut json: Value = serde_json::from_slice(&body_bytes)
-            .map_err(|_| ProxyError::InvalidJsonRequestBlocked)?;
+        let mut json: Value = serde_json::from_slice(&body_bytes).map_err(|_| {
+            state
+                .stats
+                .lock()
+                .expect("stats poisoned")
+                .record_blocked(req_id.clone(), provider_name, forwarded_path, "invalid-json");
+            ProxyError::InvalidJsonRequestBlocked
+        })?;
 
-        let report = {
+        let allowlist = state.allowlist.lock().expect("allowlist poisoned").clone();
+        scrub_report = {
             let mut vault = state.vault.lock().expect("vault mutex poisoned");
-            scrub_json_payload(&mut json, &state.detector, &mut vault)
+            scrub_json_payload_with_allowlist(&mut json, &state.detector, &mut vault, &allowlist)
         };
-        if !report.is_empty() {
+        if !scrub_report.is_empty() {
             body_bytes =
                 serde_json::to_vec(&json).map_err(|_| ProxyError::InvalidJsonRequestBlocked)?;
             modified = true;
         }
     }
+
+    state.stats.lock().expect("stats poisoned").record_forwarded(
+        req_id.clone(),
+        provider_name,
+        forwarded_path,
+        &scrub_report.counts,
+        scrub_report.total_replacements,
+        scrub_start.elapsed().as_secs_f64() * 1000.0,
+        passthrough,
+    );
 
     // Build outbound request with sanitized headers.
     let mut out_req_builder = Request::builder().method(parts.method).uri(forwarded_path);

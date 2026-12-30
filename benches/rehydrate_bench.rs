@@ -1,8 +1,8 @@
 use std::time::{Duration, Instant};
 
-use blindfold::sse::StreamRehydrator;
-use blindfold::tool_calls::ToolCallBuffer;
-use blindfold::vault::Vault;
+use blindghost::sse::StreamRehydrator;
+use blindghost::tool_calls::ToolCallBuffer;
+use blindghost::vault::Vault;
 use serde_json::json;
 
 fn percentile(sorted: &[Duration], pct: f64) -> Duration {
@@ -45,7 +45,7 @@ fn main() {
     let ssn_tok = vault.tokenize("123-45-6789");
     let mrn_tok = vault.tokenize("MRN-00482917");
 
-    println!("Blindfold Option A Rehydration Latency Benchmark (release build)");
+    println!("Blindghost Option A Rehydration Latency Benchmark (release build)");
     println!("--------------------------------------------------------------------------------");
 
     // 1. Small streaming text deltas (20 SSE events per response)
