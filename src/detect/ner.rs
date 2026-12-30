@@ -42,6 +42,16 @@ pub trait NerBackend: Send + Sync {
     fn scan(&self, text: &str) -> Vec<Detection>;
 }
 
+/// Execution mode for local NER inference.
+/// - `Standard`: CPU INT8 ONNX (`model.int8.onnx`), cross-platform.
+/// - `Blink`: Apple Neural Engine via fixed-shape CoreML `.mlpackage` and `swift/ner_worker.swift` (macOS).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum NerMode {
+    #[default]
+    Standard,
+    Blink,
+}
+
 /// Validated metadata for a `training/train.py` export directory.
 #[derive(Debug, Clone)]
 pub struct NerModelBundle {
@@ -49,24 +59,46 @@ pub struct NerModelBundle {
     pub model_path: PathBuf,
     pub tokenizer_path: PathBuf,
     pub labels: Vec<String>,
+    pub mode: NerMode,
 }
 
 impl NerModelBundle {
-    /// Verifies that `<dir>` contains an ONNX model, `tokenizer.json`, and `labels.json`.
+    /// Verifies that `<dir>` contains the expected model for `Standard` mode
+    /// (`model.int8.onnx` or `model.onnx`), `tokenizer.json`, and `labels.json`.
     pub fn validate(dir: impl AsRef<Path>) -> Result<Self, NerError> {
+        Self::validate_for_mode(dir, NerMode::Standard)
+    }
+
+    /// Verifies `<dir>` for the requested `NerMode` (`Standard` or `Blink`).
+    pub fn validate_for_mode(dir: impl AsRef<Path>, mode: NerMode) -> Result<Self, NerError> {
         let dir = dir.as_ref().to_path_buf();
         if !dir.is_dir() {
             return Err(NerError::MissingDir(dir));
         }
 
-        let int8 = dir.join("model.int8.onnx");
-        let fp32 = dir.join("model.onnx");
-        let model_path = if int8.is_file() {
-            int8
-        } else if fp32.is_file() {
-            fp32
-        } else {
-            return Err(NerError::MissingFile(int8));
+        let model_path = match mode {
+            NerMode::Standard => {
+                let int8 = dir.join("model.int8.onnx");
+                let fp32 = dir.join("model.onnx");
+                if int8.is_file() {
+                    int8
+                } else if fp32.is_file() {
+                    fp32
+                } else {
+                    return Err(NerError::MissingFile(int8));
+                }
+            }
+            NerMode::Blink => {
+                let mlmodelc = dir.join("model.mlmodelc");
+                let mlpackage = dir.join("model.mlpackage");
+                if mlmodelc.exists() {
+                    mlmodelc
+                } else if mlpackage.exists() {
+                    mlpackage
+                } else {
+                    return Err(NerError::MissingFile(mlpackage));
+                }
+            }
         };
 
         let tokenizer_path = dir.join("tokenizer.json");
@@ -96,6 +128,7 @@ impl NerModelBundle {
             model_path,
             tokenizer_path,
             labels,
+            mode,
         })
     }
 }
