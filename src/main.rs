@@ -6,11 +6,30 @@ use blindghost::config::{
     Config, DEFAULT_ANTHROPIC_UPSTREAM, DEFAULT_BIND_ADDR, DEFAULT_GEMINI_UPSTREAM,
     DEFAULT_OPENAI_UPSTREAM,
 };
+use blindghost::detect::ner::NerModeChoice;
 use blindghost::proxy::start_proxy;
 use blindghost::scan::scan_path;
 use blindghost::selftest::run_proxy_self_test;
 use blindghost::wrapper::{run_agent, AgentKind};
-use clap::{Parser, Subcommand};
+use clap::{Parser, Subcommand, ValueEnum};
+
+#[derive(Debug, Clone, Copy, ValueEnum, Default)]
+enum CliNerMode {
+    #[default]
+    Auto,
+    Blink,
+    Onnx,
+}
+
+impl From<CliNerMode> for NerModeChoice {
+    fn from(m: CliNerMode) -> Self {
+        match m {
+            CliNerMode::Auto => NerModeChoice::Auto,
+            CliNerMode::Blink => NerModeChoice::Blink,
+            CliNerMode::Onnx => NerModeChoice::Onnx,
+        }
+    }
+}
 
 #[derive(Debug, Parser)]
 #[command(
@@ -37,6 +56,8 @@ enum Commands {
         gemini_upstream: String,
         #[arg(long)]
         ner_model: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = CliNerMode::Auto)]
+        ner_mode: CliNerMode,
     },
     /// Launch Claude Code routed through an ephemeral local proxy
     Claude {
@@ -44,6 +65,8 @@ enum Commands {
         anthropic_upstream: String,
         #[arg(long)]
         ner_model: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = CliNerMode::Auto)]
+        ner_mode: CliNerMode,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -53,6 +76,8 @@ enum Commands {
         openai_upstream: String,
         #[arg(long)]
         ner_model: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = CliNerMode::Auto)]
+        ner_mode: CliNerMode,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -62,6 +87,8 @@ enum Commands {
         gemini_upstream: String,
         #[arg(long)]
         ner_model: Option<PathBuf>,
+        #[arg(long, value_enum, default_value_t = CliNerMode::Auto)]
+        ner_mode: CliNerMode,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -88,6 +115,7 @@ async fn main() -> ExitCode {
             openai_upstream,
             gemini_upstream,
             ner_model,
+            ner_mode,
         } => {
             let cfg = Config {
                 bind_addr: bind,
@@ -95,6 +123,7 @@ async fn main() -> ExitCode {
                 openai_upstream,
                 gemini_upstream,
                 ner_model,
+                ner_mode: ner_mode.into(),
             };
             match start_proxy(cfg).await {
                 Ok((addr, handle)) => {
@@ -114,11 +143,13 @@ async fn main() -> ExitCode {
         Commands::Claude {
             anthropic_upstream,
             ner_model,
+            ner_mode,
             args,
         } => {
             let cfg = Config {
                 anthropic_upstream,
                 ner_model,
+                ner_mode: ner_mode.into(),
                 ..Config::default()
             };
             match run_agent(AgentKind::Claude, cfg, &args).await {
@@ -132,11 +163,13 @@ async fn main() -> ExitCode {
         Commands::Codex {
             openai_upstream,
             ner_model,
+            ner_mode,
             args,
         } => {
             let cfg = Config {
                 openai_upstream,
                 ner_model,
+                ner_mode: ner_mode.into(),
                 ..Config::default()
             };
             match run_agent(AgentKind::Codex, cfg, &args).await {
@@ -150,11 +183,13 @@ async fn main() -> ExitCode {
         Commands::Agy {
             gemini_upstream,
             ner_model,
+            ner_mode,
             args,
         } => {
             let cfg = Config {
                 gemini_upstream,
                 ner_model,
+                ner_mode: ner_mode.into(),
                 ..Config::default()
             };
             match run_agent(AgentKind::Agy, cfg, &args).await {

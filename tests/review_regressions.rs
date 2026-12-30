@@ -187,6 +187,7 @@ async fn bug6_non_streaming_json_reply_is_rehydrated() {
         openai_upstream: format!("http://{upstream_addr}"),
         gemini_upstream: format!("http://{upstream_addr}"),
         ner_model: None,
+        ..Config::default()
     };
     let (proxy_addr, _handle) = start_proxy(cfg).await.unwrap();
 

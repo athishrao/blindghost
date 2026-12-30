@@ -123,6 +123,7 @@ async fn proxy_scrubs_anthropic_and_openai_requests_and_fixes_headers() {
         openai_upstream: upstream_url.clone(),
         gemini_upstream: upstream_url,
         ner_model: None,
+        ..Config::default()
     };
 
     let (proxy_addr, _handle) = start_proxy(cfg).await.unwrap();
@@ -198,6 +199,7 @@ async fn proxy_fails_closed_on_compressed_non_json_and_invalid_json_bodies() {
         openai_upstream: upstream_url.clone(),
         gemini_upstream: upstream_url,
         ner_model: None,
+        ..Config::default()
     };
     let (proxy_addr, _handle) = start_proxy(cfg).await.unwrap();
 

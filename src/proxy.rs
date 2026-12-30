@@ -34,7 +34,7 @@ use crate::config::Config;
 use crate::dashboard::{
     handle_dashboard_static, is_dashboard_path, json_response, SessionStats,
 };
-use crate::detect::ner::{load_ner_backend, NerError};
+use crate::detect::ner::{load_ner_backend_with_mode, NerError, NerMode};
 use crate::detect::Detector;
 use crate::scrub::{scrub_json_payload_with_allowlist, ScrubReport};
 use crate::sse::StreamRehydrator;
@@ -77,7 +77,10 @@ impl ProxyError {
 /// Shared proxy state scoped to a single CLI session.
 pub struct ProxyState {
     pub config: Config,
-    pub detector: Detector,
+    pub detector_regex: Detector,
+    pub detector_ner: Option<Detector>,
+    pub ner_mode_loaded: Option<NerMode>,
+    pub ner_enabled: AtomicBool,
     pub vault: Arc<Mutex<Vault>>,
     pub stats: Mutex<SessionStats>,
     pub allowlist: Mutex<Vec<String>>,
@@ -89,11 +92,19 @@ pub struct ProxyState {
 
 impl ProxyState {
     pub fn new(config: Config) -> Result<Self, ProxyError> {
-        let mut detector = Detector::new();
-        if let Some(dir) = &config.ner_model {
-            let backend = load_ner_backend(dir)?;
-            detector = detector.with_ner(Arc::from(backend));
-        }
+        let detector_regex = Detector::new();
+        let (detector_ner, ner_mode_loaded) = if let Some(dir) = &config.ner_model {
+            let (backend, resolved) = load_ner_backend_with_mode(dir, config.ner_mode)?;
+            let mode_name = match resolved {
+                NerMode::Blink => "blink (CoreML ANE)",
+                NerMode::Standard => "onnx (CPU)",
+            };
+            tracing::info!("loaded NER model from '{}' using {mode_name}", dir.display());
+            (Some(Detector::new().with_ner(Arc::from(backend))), Some(resolved))
+        } else {
+            (None, None)
+        };
+        let ner_enabled = AtomicBool::new(ner_mode_loaded.is_some());
 
         let mut root_store = RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -106,7 +117,10 @@ impl ProxyState {
 
         Ok(Self {
             config,
-            detector,
+            detector_regex,
+            detector_ner,
+            ner_mode_loaded,
+            ner_enabled,
             vault: Arc::new(Mutex::new(Vault::new())),
             stats: Mutex::new(SessionStats::default()),
             allowlist: Mutex::new(Vec::new()),
@@ -115,6 +129,38 @@ impl ProxyState {
             tls_connector: TlsConnector::from(Arc::new(tls_config)),
             next_request_id: AtomicU64::new(1),
         })
+    }
+
+    pub fn active_detector(&self) -> &Detector {
+        if self.ner_enabled.load(Ordering::Relaxed) {
+            self.detector_ner.as_ref().unwrap_or(&self.detector_regex)
+        } else {
+            &self.detector_regex
+        }
+    }
+
+    pub fn detector_status(&self) -> (&'static str, Vec<&'static str>) {
+        let mut available = vec!["regex"];
+        let active = match self.ner_mode_loaded {
+            Some(NerMode::Blink) => {
+                available.push("blink");
+                if self.ner_enabled.load(Ordering::Relaxed) {
+                    "blink"
+                } else {
+                    "regex"
+                }
+            }
+            Some(NerMode::Standard) => {
+                available.push("onnx");
+                if self.ner_enabled.load(Ordering::Relaxed) {
+                    "onnx"
+                } else {
+                    "regex"
+                }
+            }
+            None => "regex",
+        };
+        (active, available)
     }
 
     fn next_req_id(&self) -> String {
@@ -228,12 +274,60 @@ async fn handle_dashboard(
             let passthrough = state.passthrough.load(Ordering::Relaxed);
             let egress_guard = state.egress_guard.load(Ordering::Relaxed);
             let allowlist = state.allowlist.lock().expect("allowlist poisoned").clone();
-            let body = state
-                .stats
-                .lock()
-                .expect("stats poisoned")
-                .to_json(vault_len, passthrough, egress_guard, &allowlist);
+            let (detector_mode, available_modes) = state.detector_status();
+            let body = state.stats.lock().expect("stats poisoned").to_json(
+                vault_len,
+                passthrough,
+                egress_guard,
+                &allowlist,
+                detector_mode,
+                &available_modes,
+            );
             json_response(StatusCode::OK, body)
+        }
+        (hyper::Method::POST, "/__blindghost/api/detector") => {
+            let bytes = collect_body(req.into_body()).await.unwrap_or_default();
+            if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                if let Some(mode) = v.get("mode").and_then(Value::as_str) {
+                    match mode {
+                        "regex" => {
+                            state.ner_enabled.store(false, Ordering::Relaxed);
+                            let (cur, avail) = state.detector_status();
+                            return json_response(
+                                StatusCode::OK,
+                                serde_json::json!({ "detector_mode": cur, "available_modes": avail }),
+                            );
+                        }
+                        "blink" if state.ner_mode_loaded == Some(NerMode::Blink) => {
+                            state.ner_enabled.store(true, Ordering::Relaxed);
+                            let (cur, avail) = state.detector_status();
+                            return json_response(
+                                StatusCode::OK,
+                                serde_json::json!({ "detector_mode": cur, "available_modes": avail }),
+                            );
+                        }
+                        "onnx" if state.ner_mode_loaded == Some(NerMode::Standard) => {
+                            state.ner_enabled.store(true, Ordering::Relaxed);
+                            let (cur, avail) = state.detector_status();
+                            return json_response(
+                                StatusCode::OK,
+                                serde_json::json!({ "detector_mode": cur, "available_modes": avail }),
+                            );
+                        }
+                        "blink" | "onnx" => {
+                            return json_response(
+                                StatusCode::CONFLICT,
+                                serde_json::json!({ "error": format!("mode '{mode}' is not loaded in this session") }),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            json_response(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": "expected {\"mode\": \"regex\" | \"blink\" | \"onnx\"}" }),
+            )
         }
         (hyper::Method::POST, "/__blindghost/api/egress_guard") => {
             let bytes = collect_body(req.into_body()).await.unwrap_or_default();
@@ -478,7 +572,7 @@ async fn forward_request(
         let allowlist = state.allowlist.lock().expect("allowlist poisoned").clone();
         scrub_report = {
             let mut vault = state.vault.lock().expect("vault mutex poisoned");
-            scrub_json_payload_with_allowlist(&mut json, &state.detector, &mut vault, &allowlist)
+            scrub_json_payload_with_allowlist(&mut json, state.active_detector(), &mut vault, &allowlist)
         };
         if !scrub_report.is_empty() {
             body_bytes =

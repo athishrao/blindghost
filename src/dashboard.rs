@@ -98,6 +98,8 @@ impl SessionStats {
         passthrough: bool,
         egress_guard: bool,
         allowlist: &[String],
+        detector_mode: &str,
+        available_modes: &[&str],
     ) -> Value {
         let recent: Vec<Value> = self
             .recent
@@ -123,6 +125,8 @@ impl SessionStats {
             "vault_entries": vault_entries,
             "passthrough": passthrough,
             "egress_guard": egress_guard,
+            "detector_mode": detector_mode,
+            "available_modes": available_modes,
             "allowlist_count": allowlist.len(),
             "allowlist": allowlist,
             "counts_by_rule": self.counts_by_rule,
@@ -207,6 +211,15 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
     .brand img { width: 32px; height: 32px; border-radius: 8px; }
     .pill { margin-left: auto; display: inline-flex; align-items: center; gap: 0.4rem; padding: 0.25rem 0.65rem; border-radius: 999px; font-family: var(--mono); font-size: 0.75rem; border: 1px solid var(--border); background: var(--surface); color: var(--mint); }
     .pill.off { color: var(--amber); border-color: rgba(245,185,66,.4); }
+    .pill.engine { margin-left: 0; color: var(--text); border-color: var(--border); background: var(--surface-2); }
+    .pill.engine.blink { color: var(--mint); border-color: rgba(61,214,163,.4); }
+    .pill.engine.onnx { color: var(--accent); border-color: rgba(37,117,255,.45); }
+    .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 9px; overflow: hidden; margin-bottom: 0.75rem; }
+    .seg button { background: #111117; color: var(--muted); border: 0; border-right: 1px solid var(--border); padding: 0.38rem 0.8rem; font: inherit; font-size: 0.8rem; font-weight: 600; cursor: pointer; }
+    .seg button:last-child { border-right: 0; }
+    .seg button.active { background: var(--accent); color: #fff; }
+    .seg button.active.blink { background: rgba(61,214,163,.2); color: var(--mint); }
+    .seg button:disabled { opacity: 0.4; cursor: not-allowed; }
     main { padding-block: 2rem 4rem; display: flex; flex-direction: column; gap: 1.5rem; }
     .grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 1rem; }
     .card { background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius); padding: 1.1rem 1.2rem; }
@@ -244,6 +257,7 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
     <div class="nav-inner">
       <div class="brand"><img src="/__blindghost/mark.png" alt=""><span>Blindghost</span></div>
       <span class="muted mono" id="ver"></span>
+      <span class="pill engine" id="engine-pill">engine: regex</span>
       <span class="pill" id="mode-pill">● scrubbing active</span>
     </div>
   </header>
@@ -259,6 +273,12 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
     <section class="two-col">
       <div class="card">
         <h2>Session controls <span style="display:flex;gap:.45rem"><button class="btn" id="toggle-eg">Egress guard: on</button><button class="btn" id="toggle-pt">Pause scrubbing</button></span></h2>
+        <div class="muted" style="margin-bottom:.4rem">Detector engine</div>
+        <div class="seg" id="engine-switch" role="group" aria-label="Detector engine">
+          <button type="button" data-mode="regex">Regex</button>
+          <button type="button" data-mode="blink">Blink · ANE</button>
+          <button type="button" data-mode="onnx">ONNX · CPU</button>
+        </div>
         <div class="muted" style="margin-bottom:.75rem">Allowlist exact values to leave unhidden for this session only (in memory, wiped on exit).</div>
         <form class="row" id="allow-form">
           <input type="text" id="allow-input" placeholder="e.g. dev@example.test or fake_key_123" autocomplete="off">
@@ -323,6 +343,20 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
           btn.className = 'btn warn';
         }
 
+        const modeLabels = { regex: 'regex', blink: 'blink · ANE', onnx: 'onnx · CPU' };
+        const ep = el('engine-pill');
+        const curMode = d.detector_mode || 'regex';
+        ep.textContent = 'engine: ' + (modeLabels[curMode] || curMode);
+        ep.className = 'pill engine ' + curMode;
+        const avail = new Set(d.available_modes || ['regex']);
+        document.querySelectorAll('#engine-switch button').forEach(b => {
+          const m = b.dataset.mode;
+          const ok = avail.has(m);
+          b.disabled = !ok;
+          b.title = ok ? ('Switch to ' + modeLabels[m]) : (m === 'blink' ? 'Not loaded (start with --ner-model <dir> on Apple Silicon with ner_worker)' : 'Not loaded in this session');
+          b.className = (m === curMode) ? ('active ' + m) : '';
+        });
+
         const allow = el('allow-list');
         allow.innerHTML = d.allowlist.length
           ? d.allowlist.map(v => `<span class="chip">${esc(v)} <button title="Remove" data-rm="${esc(v)}">&times;</button></span>`).join('')
@@ -380,6 +414,18 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
       });
       refresh();
     };
+
+    document.querySelectorAll('#engine-switch button').forEach(b => {
+      b.onclick = async () => {
+        if (b.disabled) return;
+        await fetch('/__blindghost/api/detector', {
+          method: 'POST',
+          headers: {'Content-Type': 'application/json'},
+          body: JSON.stringify({ mode: b.dataset.mode })
+        });
+        refresh();
+      };
+    });
 
     el('allow-form').onsubmit = e => {
       e.preventDefault();

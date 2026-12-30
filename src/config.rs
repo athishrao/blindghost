@@ -1,6 +1,8 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use crate::detect::ner::NerModeChoice;
+
 pub const DEFAULT_ANTHROPIC_UPSTREAM: &str = "https://api.anthropic.com";
 pub const DEFAULT_OPENAI_UPSTREAM: &str = "https://api.openai.com";
 pub const DEFAULT_GEMINI_UPSTREAM: &str = "https://generativelanguage.googleapis.com";
@@ -12,9 +14,11 @@ pub struct Config {
     pub anthropic_upstream: String,
     pub openai_upstream: String,
     pub gemini_upstream: String,
-    /// Optional directory containing `model.int8.onnx` (or `model.onnx`),
-    /// `tokenizer.json`, and `labels.json` from `training/train.py`.
+    /// Optional directory containing a CoreML Blink bundle (`model.mlpackage` / `model.mlmodelc`)
+    /// or ONNX model (`model.int8.onnx` / `model.onnx`), plus `tokenizer.json` and `labels.json`.
     pub ner_model: Option<PathBuf>,
+    /// Execution mode when `ner_model` is provided (`auto`, `blink`, or `onnx`).
+    pub ner_mode: NerModeChoice,
 }
 
 impl Default for Config {
@@ -27,6 +31,7 @@ impl Default for Config {
             openai_upstream: DEFAULT_OPENAI_UPSTREAM.to_string(),
             gemini_upstream: DEFAULT_GEMINI_UPSTREAM.to_string(),
             ner_model: None,
+            ner_mode: NerModeChoice::Auto,
         }
     }
 }

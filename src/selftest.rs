@@ -229,6 +229,7 @@ pub async fn run_proxy_self_test(ner_model: Option<PathBuf>) -> Vec<ProbeResult>
         openai_upstream: format!("http://{upstream_addr}"),
         gemini_upstream: format!("http://{upstream_addr}"),
         ner_model,
+        ner_mode: crate::detect::ner::NerModeChoice::Auto,
     };
     let (proxy_addr, proxy_handle) = start_proxy(cfg).await.expect("failed to start proxy");
 

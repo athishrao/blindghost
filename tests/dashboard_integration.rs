@@ -105,6 +105,7 @@ async fn dashboard_serves_ui_tracks_stats_allowlist_and_passthrough() {
         openai_upstream: format!("http://{upstream_addr}"),
         gemini_upstream: format!("http://{upstream_addr}"),
         ner_model: None,
+        ..Config::default()
     };
     let (proxy_addr, _handle) = start_proxy(cfg).await.unwrap();
 
