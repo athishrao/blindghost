@@ -107,7 +107,7 @@ main { padding-bottom: 5rem; }
 h2 { font-size: clamp(1.5rem, 3vw, 2rem); line-height: 1.2; letter-spacing: -0.025em; margin: 0 0 0.75rem; }
 .lede { max-width: 78ch; margin: 0 0 1.5rem; color: var(--muted); font-size: 1.05rem; text-wrap: pretty; }
 .lede strong { color: var(--text); font-weight: 650; }
-.note { max-width: 78ch; margin: 0.5rem 0 0; color: var(--muted); font-size: 0.92rem; }
+.note { margin: 0.5rem 0 0; color: var(--muted); font-size: 0.92rem; }
 
 /* Hero */
 .hero { text-align: center; padding-top: 3rem; }

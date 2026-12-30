@@ -59,15 +59,17 @@ API_KEY = os.environ["API_KEY"]</pre>
 
   <section class="guides" aria-label="At a glance">
     <div class="guide-group">
-      <span class="guide-label">Stack</span>
-      <span class="chip"><b>Claude Code</b> verified</span>
-      <span class="chip"><b>Codex CLI</b> mock-tested</span>
-      <span class="chip"><b>Antigravity CLI</b> mock-tested</span>
+      <span class="guide-label">Agents</span>
+      <span class="chip"><b>Claude Code</b></span>
+      <span class="chip"><b>Codex CLI</b></span>
+      <span class="chip"><b>Antigravity CLI</b></span>
+    </div>
+    <div class="guide-group">
+      <span class="guide-label">Built-in</span>
       <span class="chip"><b>HTTPS</b> rustls</span>
       <span class="chip"><b>In-memory</b> zero disk</span>
-      <span class="chip"><b>Egress guard</b> on by default</span>
-      <span class="chip"><b>Blink mode</b> CoreML ANE</span>
-      <span class="chip"><b>Fail-closed</b> blocks unscannable bodies</span>
+      <span class="chip"><b>Egress guard</b> default on</span>
+      <span class="chip"><b>Blink</b> CoreML ANE</span>
     </div>
   </section>
 
@@ -77,8 +79,8 @@ API_KEY = os.environ["API_KEY"]</pre>
     <ol class="steps">
       <li><b>1</b><h3>Intercept</h3><p>Spawns an ephemeral loopback proxy and strips <code>Accept-Encoding</code>.</p></li>
       <li><b>2</b><h3>Scrub</h3><p>Replaces API keys, <code>.env</code> secrets, DB URLs, and PII with session placeholders.</p></li>
-      <li><b>3</b><h3>Restore</h3><p>Rehydrates placeholders live across SSE streams, JSON replies, and tool calls.</p></li>
-      <li><b>4</b><h3>Block</h3><p>Rejects compressed, non-JSON, or invalid request bodies (<code>415</code> / <code>400</code>).</p></li>
+      <li><b>3</b><h3>Restore &amp; Guard</h3><p>Rehydrates SSE streams, JSON, and tool calls—while keeping placeholders masked in risky commands (<code>curl</code>, <code>ssh</code>, <code>base64</code>).</p></li>
+      <li><b>4</b><h3>Dashboard</h3><p>Live local UI at <code>/__blindghost/</code> (pause, allowlist, egress toggle).</p></li>
     </ol>
   </section>
 
@@ -97,7 +99,7 @@ API_KEY = os.environ["API_KEY"]</pre>
         </tbody>
       </table>
     </div>
-    <p class="note">Streaming rehydration adds 40.7 µs p50 (20 SSE deltas) and 468.0 µs p50 on a 250 KB tool call. Fine-tuned model caught 9/9 review cases (98.1% char precision / recall on target labels, Nemotron in-distribution).</p>
+    <p class="note">Streaming rehydration adds 40.7 µs p50 (20 SSE deltas) and 468.0 µs p50 on a 250 KB tool call.<br>Fine-tuned model caught 9/9 review cases (98.1% char precision / recall on target labels, Nemotron in-distribution).</p>
   </section>
 
   <section id="faq">

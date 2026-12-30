@@ -6,6 +6,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="License: MIT"></a>
   <img src="https://img.shields.io/badge/rust-single%20binary-orange?logo=rust" alt="Single Rust binary">
   <img src="https://img.shields.io/badge/agents-Claude%20%7C%20Codex%20%7C%20agy-2575ff" alt="Claude Code, Codex CLI, and Antigravity CLI">
+  <img src="https://img.shields.io/badge/blink%20ANE-9.8%20ms%20p50-3dd6a3?logo=apple" alt="Blink mode CoreML ANE: 9.8 ms p50">
 </p>
 
 # Blindghost
@@ -43,11 +44,11 @@ To scan a repo for secrets covered by active rules (without printing raw values)
 
 ## Supported Agents
 
-| Agent | Launcher | Env Var Injected | Default Upstream | Status |
-| :--- | :--- | :--- | :--- | :--- |
-| **Claude Code** | `blindghost claude` | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` | Verified (1-prompt local session) |
-| **Codex CLI** | `blindghost codex` | `OPENAI_BASE_URL` | `https://api.openai.com` | Responses API mock-tested |
-| **Antigravity CLI** | `blindghost agy` | `GOOGLE_GEMINI_BASE_URL` | `https://generativelanguage.googleapis.com` | Gemini SSE mock-tested* |
+| Agent | Launcher | Env Var Injected | Default Upstream |
+| :--- | :--- | :--- | :--- |
+| **Claude Code** | `blindghost claude` | `ANTHROPIC_BASE_URL` | `https://api.anthropic.com` |
+| **Codex CLI** | `blindghost codex` | `OPENAI_BASE_URL` | `https://api.openai.com` |
+| **Antigravity CLI**\* | `blindghost agy` | `GOOGLE_GEMINI_BASE_URL` | `https://generativelanguage.googleapis.com` |
 
 \*`agy` requires `GEMINI_API_KEY` and `"modelProvider": "gemini"` in `~/.gemini/antigravity-cli/settings.json` to honor `GOOGLE_GEMINI_BASE_URL`.
 
