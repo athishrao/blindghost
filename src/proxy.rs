@@ -82,6 +82,7 @@ pub struct ProxyState {
     pub stats: Mutex<SessionStats>,
     pub allowlist: Mutex<Vec<String>>,
     pub passthrough: AtomicBool,
+    pub egress_guard: AtomicBool,
     pub tls_connector: TlsConnector,
     pub next_request_id: AtomicU64,
 }
@@ -110,6 +111,7 @@ impl ProxyState {
             stats: Mutex::new(SessionStats::default()),
             allowlist: Mutex::new(Vec::new()),
             passthrough: AtomicBool::new(false),
+            egress_guard: AtomicBool::new(true),
             tls_connector: TlsConnector::from(Arc::new(tls_config)),
             next_request_id: AtomicU64::new(1),
         })
@@ -224,13 +226,30 @@ async fn handle_dashboard(
         (hyper::Method::GET, "/__blindghost/api/status") => {
             let vault_len = state.vault.lock().expect("vault poisoned").len();
             let passthrough = state.passthrough.load(Ordering::Relaxed);
+            let egress_guard = state.egress_guard.load(Ordering::Relaxed);
             let allowlist = state.allowlist.lock().expect("allowlist poisoned").clone();
             let body = state
                 .stats
                 .lock()
                 .expect("stats poisoned")
-                .to_json(vault_len, passthrough, &allowlist);
+                .to_json(vault_len, passthrough, egress_guard, &allowlist);
             json_response(StatusCode::OK, body)
+        }
+        (hyper::Method::POST, "/__blindghost/api/egress_guard") => {
+            let bytes = collect_body(req.into_body()).await.unwrap_or_default();
+            if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                if let Some(enabled) = v.get("enabled").and_then(Value::as_bool) {
+                    state.egress_guard.store(enabled, Ordering::Relaxed);
+                    return json_response(
+                        StatusCode::OK,
+                        serde_json::json!({ "egress_guard": enabled }),
+                    );
+                }
+            }
+            json_response(
+                StatusCode::BAD_REQUEST,
+                serde_json::json!({ "error": "expected {\"enabled\": bool}" }),
+            )
         }
         (hyper::Method::POST, "/__blindghost/api/passthrough") => {
             let bytes = collect_body(req.into_body()).await.unwrap_or_default();
@@ -532,9 +551,10 @@ async fn forward_request(
         // Live streaming: rehydrate each incoming chunk immediately without buffering the whole reply.
         let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(32);
         let vault_arc = Arc::clone(&state.vault);
+        let egress_guard = state.egress_guard.load(Ordering::Relaxed);
 
         tokio::spawn(async move {
-            let mut rehydrator = StreamRehydrator::new(req_id);
+            let mut rehydrator = StreamRehydrator::with_egress_guard(req_id, egress_guard);
             while let Some(frame_res) =
                 std::future::poll_fn(|cx| Pin::new(&mut resp_body).poll_frame(cx)).await
             {
@@ -567,9 +587,10 @@ async fn forward_request(
 
         if is_json_resp && !resp_bytes.is_empty() {
             if let Ok(mut json) = serde_json::from_slice::<Value>(&resp_bytes) {
+                let egress_guard = state.egress_guard.load(Ordering::Relaxed);
                 {
                     let vault = state.vault.lock().expect("vault mutex poisoned");
-                    crate::tool_calls::rehydrate_json_strings(&mut json, &vault);
+                    crate::tool_calls::rehydrate_json_strings_with_guard(&mut json, &vault, egress_guard);
                 }
                 if let Ok(serialized) = serde_json::to_vec(&json) {
                     resp_bytes = serialized;

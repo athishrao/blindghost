@@ -16,6 +16,11 @@ use crate::vault::Vault;
 /// When an object contains a JSON-encoded `"arguments"` string (OpenAI / Codex
 /// Responses API), rehydrates that inner JSON with proper escaping too.
 pub fn rehydrate_json_strings(value: &mut Value, vault: &Vault) {
+    rehydrate_json_strings_with_guard(value, vault, true);
+}
+
+/// Same as `rehydrate_json_strings`, with an explicit toggle for the tool-call egress guard.
+pub fn rehydrate_json_strings_with_guard(value: &mut Value, vault: &Vault, egress_guard: bool) {
     match value {
         Value::String(s) => {
             let restored = vault.replace_surrogates(s);
@@ -25,21 +30,22 @@ pub fn rehydrate_json_strings(value: &mut Value, vault: &Vault) {
         }
         Value::Array(items) => {
             for item in items {
-                rehydrate_json_strings(item, vault);
+                rehydrate_json_strings_with_guard(item, vault, egress_guard);
             }
         }
         Value::Object(map) => {
             for (key, val) in map.iter_mut() {
                 if key == "arguments" {
                     if let Value::String(raw_args) = val {
-                        let restored = rehydrate_tool_json(raw_args, vault);
+                        let restored =
+                            rehydrate_tool_json_with_guard(raw_args, vault, egress_guard);
                         if restored != *raw_args {
                             *raw_args = restored;
                         }
                         continue;
                     }
                 }
-                rehydrate_json_strings(val, vault);
+                rehydrate_json_strings_with_guard(val, vault, egress_guard);
             }
         }
         _ => {}
@@ -47,16 +53,28 @@ pub fn rehydrate_json_strings(value: &mut Value, vault: &Vault) {
 }
 
 /// Parses a complete JSON argument string, rehydrates only string values, and
-/// re-serializes valid JSON. If the payload is not valid JSON, falls back to
-/// direct surrogate replacement so data is never silently dropped.
+/// re-serializes valid JSON. If the egress guard is enabled and detects a
+/// restored secret inside a risky network/exfiltration command, keeps the
+/// placeholder masked.
 pub fn rehydrate_tool_json(raw_json: &str, vault: &Vault) -> String {
-    match serde_json::from_str::<Value>(raw_json) {
+    rehydrate_tool_json_with_guard(raw_json, vault, true)
+}
+
+/// Same as `rehydrate_tool_json`, with an explicit toggle for the tool-call egress guard.
+pub fn rehydrate_tool_json_with_guard(raw_json: &str, vault: &Vault, egress_guard: bool) -> String {
+    let rehydrated = match serde_json::from_str::<Value>(raw_json) {
         Ok(mut val) => {
-            rehydrate_json_strings(&mut val, vault);
+            rehydrate_json_strings_with_guard(&mut val, vault, egress_guard);
             serde_json::to_string(&val).unwrap_or_else(|_| vault.replace_surrogates(raw_json))
         }
         Err(_) => vault.replace_surrogates(raw_json),
+    };
+
+    if egress_guard && crate::egress::check_tool_call_egress(raw_json, &rehydrated).is_some() {
+        return raw_json.to_string();
     }
+
+    rehydrated
 }
 
 /// Per-block buffer for streaming tool-call JSON fragments.
@@ -92,16 +110,35 @@ impl ToolCallBuffer {
         index: usize,
         vault: &Vault,
     ) -> Option<String> {
+        self.finish_and_rehydrate_with_guard(request_id, index, vault, true)
+    }
+
+    pub fn finish_and_rehydrate_with_guard(
+        &mut self,
+        request_id: &str,
+        index: usize,
+        vault: &Vault,
+        egress_guard: bool,
+    ) -> Option<String> {
         let raw = self.buffers.remove(&(request_id.to_string(), index))?;
         if raw.is_empty() {
             return None;
         }
-        Some(rehydrate_tool_json(&raw, vault))
+        Some(rehydrate_tool_json_with_guard(&raw, vault, egress_guard))
     }
 
     /// Drains and rehydrates all buffered tool calls for a given `request_id`
     /// in ascending index order.
     pub fn drain_request(&mut self, request_id: &str, vault: &Vault) -> Vec<(usize, String)> {
+        self.drain_request_with_guard(request_id, vault, true)
+    }
+
+    pub fn drain_request_with_guard(
+        &mut self,
+        request_id: &str,
+        vault: &Vault,
+        egress_guard: bool,
+    ) -> Vec<(usize, String)> {
         let keys: Vec<(String, usize)> = self
             .buffers
             .keys()
@@ -113,7 +150,10 @@ impl ToolCallBuffer {
         for key in keys {
             if let Some(raw) = self.buffers.remove(&key) {
                 if !raw.is_empty() {
-                    out.push((key.1, rehydrate_tool_json(&raw, vault)));
+                    out.push((
+                        key.1,
+                        rehydrate_tool_json_with_guard(&raw, vault, egress_guard),
+                    ));
                 }
             }
         }

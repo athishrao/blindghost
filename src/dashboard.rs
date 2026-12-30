@@ -92,7 +92,13 @@ impl SessionStats {
         self.recent.push_front(event);
     }
 
-    pub fn to_json(&self, vault_entries: usize, passthrough: bool, allowlist: &[String]) -> Value {
+    pub fn to_json(
+        &self,
+        vault_entries: usize,
+        passthrough: bool,
+        egress_guard: bool,
+        allowlist: &[String],
+    ) -> Value {
         let recent: Vec<Value> = self
             .recent
             .iter()
@@ -116,6 +122,7 @@ impl SessionStats {
             "total_replacements": self.total_replacements,
             "vault_entries": vault_entries,
             "passthrough": passthrough,
+            "egress_guard": egress_guard,
             "allowlist_count": allowlist.len(),
             "allowlist": allowlist,
             "counts_by_rule": self.counts_by_rule,
@@ -251,7 +258,7 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
 
     <section class="two-col">
       <div class="card">
-        <h2>Session controls <button class="btn" id="toggle-pt">Pause scrubbing</button></h2>
+        <h2>Session controls <span style="display:flex;gap:.45rem"><button class="btn" id="toggle-eg">Egress guard: on</button><button class="btn" id="toggle-pt">Pause scrubbing</button></span></h2>
         <div class="muted" style="margin-bottom:.75rem">Allowlist exact values to leave unhidden for this session only (in memory, wiped on exit).</div>
         <form class="row" id="allow-form">
           <input type="text" id="allow-input" placeholder="e.g. dev@example.test or fake_key_123" autocomplete="off">
@@ -290,6 +297,17 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
         el('stat-rep').textContent = d.total_replacements;
         el('stat-vault').textContent = d.vault_entries;
         el('stat-blk').textContent = d.blocked_requests;
+
+        const egBtn = el('toggle-eg');
+        if (d.egress_guard) {
+          egBtn.textContent = 'Egress guard: on';
+          egBtn.className = 'btn';
+          egBtn.dataset.on = '1';
+        } else {
+          egBtn.textContent = 'Egress guard: off';
+          egBtn.className = 'btn warn';
+          egBtn.dataset.on = '0';
+        }
 
         const pill = el('mode-pill');
         const btn = el('toggle-pt');
@@ -342,6 +360,16 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
       });
       refresh();
     }
+
+    el('toggle-eg').onclick = async () => {
+      const enabled = el('toggle-eg').dataset.on !== '1';
+      await fetch('/__blindghost/api/egress_guard', {
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify({ enabled })
+      });
+      refresh();
+    };
 
     el('toggle-pt').onclick = async () => {
       const paused = el('mode-pill').classList.contains('off');

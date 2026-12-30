@@ -158,15 +158,21 @@ pub struct StreamRehydrator {
     framer: SseFramer,
     text_states: HashMap<(String, usize), SlidingRehydrator>,
     tool_buffers: ToolCallBuffer,
+    egress_guard: bool,
 }
 
 impl StreamRehydrator {
     pub fn new(request_id: impl Into<String>) -> Self {
+        Self::with_egress_guard(request_id, true)
+    }
+
+    pub fn with_egress_guard(request_id: impl Into<String>, egress_guard: bool) -> Self {
         Self {
             request_id: request_id.into(),
             framer: SseFramer::new(),
             text_states: HashMap::new(),
             tool_buffers: ToolCallBuffer::new(),
+            egress_guard,
         }
     }
 
@@ -308,7 +314,7 @@ impl StreamRehydrator {
             }
             "response.output_item.done" => {
                 // Rehydrate complete tool call / message item including nested JSON `arguments`.
-                crate::tool_calls::rehydrate_json_strings(json, vault);
+                crate::tool_calls::rehydrate_json_strings_with_guard(json, vault, self.egress_guard);
                 let serialized = serde_json::to_string(json).unwrap_or_default();
                 format_sse_event(prefix_lines, &serialized, line_sep, delim)
             }
@@ -322,13 +328,14 @@ impl StreamRehydrator {
             }
             "response.function_call_arguments.done" => {
                 // Drain any buffered fragments for this output index.
-                let buffered = self.tool_buffers.finish_and_rehydrate(
+                let buffered = self.tool_buffers.finish_and_rehydrate_with_guard(
                     &self.request_id,
                     output_index,
                     vault,
+                    self.egress_guard,
                 );
                 let restored = if let Some(args) = json.get("arguments").and_then(Value::as_str) {
-                    crate::tool_calls::rehydrate_tool_json(args, vault)
+                    crate::tool_calls::rehydrate_tool_json_with_guard(args, vault, self.egress_guard)
                 } else {
                     buffered.unwrap_or_default()
                 };
@@ -356,7 +363,7 @@ impl StreamRehydrator {
             }
             "response.completed" | "response.done" => {
                 let mut out = self.flush_all_pending(vault);
-                crate::tool_calls::rehydrate_json_strings(json, vault);
+                crate::tool_calls::rehydrate_json_strings_with_guard(json, vault, self.egress_guard);
                 let serialized = serde_json::to_string(json).unwrap_or_default();
                 out.push_str(&format_sse_event(prefix_lines, &serialized, line_sep, delim));
                 out
@@ -449,7 +456,7 @@ impl StreamRehydrator {
                 // Option A: emit single rehydrated `input_json_delta` before stop event.
                 if let Some(rehydrated_json) =
                     self.tool_buffers
-                        .finish_and_rehydrate(&self.request_id, index, vault)
+                        .finish_and_rehydrate_with_guard(&self.request_id, index, vault, self.egress_guard)
                 {
                     let delta_event = json!({
                         "type": "content_block_delta",
@@ -526,7 +533,7 @@ impl StreamRehydrator {
                             .get_mut("functionCall")
                             .and_then(|fc| fc.get_mut("args"))
                         {
-                            crate::tool_calls::rehydrate_json_strings(args, vault);
+                            crate::tool_calls::rehydrate_json_strings_with_guard(args, vault, self.egress_guard);
                         }
                     }
                 } else if has_finish {
@@ -626,7 +633,7 @@ impl StreamRehydrator {
                         }
                     }
                     if reason == "tool_calls" {
-                        flushed_tool_calls = self.tool_buffers.drain_request(&self.request_id, vault);
+                        flushed_tool_calls = self.tool_buffers.drain_request_with_guard(&self.request_id, vault, self.egress_guard);
                     }
                 }
             }
@@ -660,7 +667,7 @@ impl StreamRehydrator {
 
         if saw_finish_reason {
             // Drain any orphaned tool buffers on non-tool_calls finish reasons as well.
-            let remaining = self.tool_buffers.drain_request(&self.request_id, vault);
+            let remaining = self.tool_buffers.drain_request_with_guard(&self.request_id, vault, self.egress_guard);
             if !remaining.is_empty() {
                 let id = json.get("id").and_then(Value::as_str).unwrap_or("");
                 let tc_array: Vec<Value> = remaining
@@ -715,7 +722,7 @@ impl StreamRehydrator {
             }
         }
 
-        let remaining_tools = self.tool_buffers.drain_request(&self.request_id, vault);
+        let remaining_tools = self.tool_buffers.drain_request_with_guard(&self.request_id, vault, self.egress_guard);
         for (idx, rehydrated_json) in remaining_tools {
             let event = json!({
                 "type": "content_block_delta",

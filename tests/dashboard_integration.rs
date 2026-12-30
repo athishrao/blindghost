@@ -142,7 +142,19 @@ async fn dashboard_serves_ui_tracks_stats_allowlist_and_passthrough() {
     let s: Value = serde_json::from_str(&status_json).unwrap();
     assert_eq!(s["total_requests"], 1);
     assert_eq!(s["total_replacements"], 1);
+    assert_eq!(s["egress_guard"], true);
     assert!(!status_json.contains("123-45-6789"));
+
+    // 3b. Egress guard can be toggled off and back on via API.
+    let (status, eg_off) = send(
+        proxy_addr,
+        Method::POST,
+        "/__blindghost/api/egress_guard",
+        Some(json!({"enabled": false}).to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(eg_off.contains("false"));
 
     // 4. Passthrough mode pauses scrubbing cleanly.
     let (status, _) = send(

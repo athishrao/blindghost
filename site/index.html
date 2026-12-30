@@ -8,7 +8,7 @@
   <title>Blindghost: local secret &amp; PII proxy for Claude Code and Codex CLI</title>
   <meta name="description" content="Single-binary Rust proxy that swaps secrets and PII for in-memory placeholders before requests hit the model provider, and restores them live in streaming replies.">
   <meta property="og:title" content="Blindghost: keep secrets local while coding with AI">
-  <meta property="og:description" content="Single-binary Rust proxy for Claude Code and Codex CLI. Zero disk persistence, sub-millisecond rehydration.">
+  <meta property="og:description" content="Single-binary Rust proxy for Claude Code, Codex CLI, and Antigravity CLI. Zero disk persistence, live streaming rehydration.">
   <link rel="stylesheet" href="style.css">
 </head>
 <body>
@@ -18,7 +18,6 @@
     <a class="brand" href="#top"><img src="assets/mark.png" alt=""><span>Blindghost</span></a>
     <nav aria-label="Main">
       <a href="#how">How it works</a>
-      <a href="#benchmarks">Speed</a>
       <a href="#limits">Limits</a>
       <a href="#faq">FAQ</a>
     </nav>
@@ -28,9 +27,9 @@
 
 <main id="top">
   <section class="hero">
-    <img class="float-mark" src="assets/mark.png" alt="Blindghost mascot: a friendly blindghosted ghost">
+    <img class="float-mark" src="assets/mark.png" alt="Blindghost mascot: a friendly blindfolded ghost">
     <h1>Nothing personal, agent.<br><span>Just what you need to know.</span></h1>
-    <p class="lede">A single Rust binary in front of <strong>Claude Code</strong> and <strong>Codex CLI</strong>. Swaps secrets for in-memory placeholders outbound, restores them live inbound.</p>
+    <p class="lede">A single Rust binary in front of <strong>Claude Code</strong>, <strong>Codex CLI</strong>, and <strong>Antigravity CLI</strong>. Swaps secrets for in-memory placeholders outbound, restores them live inbound.</p>
     <div class="hero-actions">
       <a class="btn big" href="#install-dialog" data-open-dialog="install-dialog">Install CLI</a>
       <a class="btn big ghost" href="#how">How it works</a>
@@ -66,6 +65,7 @@ API_KEY = os.environ["API_KEY"]</pre>
       <span class="chip"><b>Antigravity CLI</b> mock-tested</span>
       <span class="chip"><b>HTTPS</b> rustls</span>
       <span class="chip"><b>In-memory</b> zero disk</span>
+      <span class="chip"><b>Egress guard</b> on by default</span>
       <span class="chip"><b>Fail-closed</b> blocks unscannable bodies</span>
     </div>
   </section>
@@ -81,32 +81,14 @@ API_KEY = os.environ["API_KEY"]</pre>
     </ol>
   </section>
 
-  <section id="benchmarks">
-    <p class="eyebrow">Speed</p>
-    <h2>Sub-millisecond overhead</h2>
-    <div class="table-wrap">
-      <table>
-        <thead>
-          <tr><th>Workload</th><th class="num">p50</th><th class="num">p95</th><th class="num">p99</th></tr>
-        </thead>
-        <tbody>
-          <tr><td><code>small_text_stream</code> (20 deltas)</td><td class="num">40.7 µs</td><td class="num">47.3 µs</td><td class="num">49.9 µs</td></tr>
-          <tr><td><code>interleaved_blocks</code> (4×10 deltas)</td><td class="num">66.2 µs</td><td class="num">67.9 µs</td><td class="num">70.7 µs</td></tr>
-          <tr><td><code>tool_call_option_a</code> (5 KB)</td><td class="num">11.2 µs</td><td class="num">11.5 µs</td><td class="num">15.2 µs</td></tr>
-          <tr><td><code>tool_call_option_a</code> (50 KB)</td><td class="num">103.6 µs</td><td class="num">105.0 µs</td><td class="num">108.8 µs</td></tr>
-          <tr><td><code>tool_call_option_a</code> (250 KB)</td><td class="num">468.0 µs</td><td class="num">480.7 µs</td><td class="num">489.9 µs</td></tr>
-        </tbody>
-      </table>
-    </div>
-  </section>
-
   <section id="limits">
     <p class="eyebrow">Limits</p>
     <h2>What it doesn't do</h2>
     <ul>
       <li><strong>Best-effort detection.</strong>Free-text names and street addresses aren't caught yet.</li>
       <li><strong>Local transcripts stay raw.</strong>The agent still reads real values on your machine.</li>
-      <li><strong>Tool calls get real values back.</strong>Doesn't stop a prompt-injected agent from exfiltrating them.</li>
+      <li><strong>Restored placeholders guarded.</strong>Risky tool calls (<code>curl</code>, <code>ssh</code>, <code>base64</code>, etc.) keep placeholders masked; toggleable in the dashboard.</li>
+      <li><strong>Direct shell reads aren't blocked.</strong>An agent can still run <code>cat .env | curl …</code> on its own—use a sandbox too.</li>
     </ul>
   </section>
 
@@ -142,8 +124,8 @@ API_KEY = os.environ["API_KEY"]</pre>
     <span>MIT · blindghost.vectorcrux.com</span>
     <nav aria-label="Sections">
       <a href="#how">How it works</a>
-      <a href="#benchmarks">Speed</a>
       <a href="#limits">Limits</a>
+      <a href="#faq">FAQ</a>
     </nav>
   </div>
 </footer>

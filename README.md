@@ -30,13 +30,16 @@ cargo build --release
 ./target/release/blindghost proxy --bind 127.0.0.1:8787
 ```
 
-When running, open **`http://127.0.0.1:<port>/__blindghost/`** for the local dashboard. It shows request counts, entities caught by rule, latency, and blocked requests (**zero raw secrets logged**), plus live controls to **pause/resume scrubbing** or **allowlist exact values** for the current session.
+When running, open **`http://127.0.0.1:<port>/__blindghost/`** for the local dashboard. It shows request counts, entities caught by rule, latency, and blocked requests (**zero raw secrets logged**), plus live controls to **pause/resume scrubbing**, toggle the **tool-call egress guard**, or **allowlist exact values** for the current session.
 
-To verify what gets caught through the real proxy with synthetic probes:
+To scan a repo for secrets covered by active rules (without printing raw values) or run synthetic probes through the real proxy:
 
 ```bash
+./target/release/blindghost scan .
 ./target/release/blindghost test
 ```
+
+*(Homebrew formula template lives at [Formula/blindghost.rb](Formula/blindghost.rb) and release builds are automated in [.github/workflows/release.yml](.github/workflows/release.yml).)*
 
 ## Supported Agents
 
@@ -53,6 +56,7 @@ To verify what gets caught through the real proxy with synthetic probes:
 - **Zero disk persistence:** The bidirectional surrogate vault (`__PHI_a1b2c3__`) lives strictly in memory and is dropped on exit.
 - **Fail-closed on unscannable bodies:** Non-empty request bodies with `Content-Encoding`, non-JSON `Content-Type`, or invalid JSON are rejected (`415` / `400`) instead of forwarded unscanned. Empty-body requests (e.g., `GET`) pass through.
 - **Live streaming & intact tool calls:** Two-layer SSE framing + sliding-window rehydration handles split tokens across chunks, interleaved blocks, non-streaming JSON replies, and JSON-escaped tool-call arguments.
+- **Tool-call egress guard (on by default, toggleable in dashboard):** If a restored placeholder would land inside a risky exfiltration/encoding command (`curl`, `wget`, `nc`, `ssh`, `scp`, `base64`, `requests.*`, `fetch(`, etc.), Blindghost keeps the placeholder masked. Normal file edits and network commands without restored secrets are untouched.
 - **Signed thinking blocks preserved:** Claude `thinking` and `redacted_thinking` blocks pass through byte-for-byte.
 - **Optional local ONNX NER (`--ner-model <dir>`):** Scaffolded behind `--features ner` for free-text names and addresses.
 
@@ -81,7 +85,7 @@ Measured with `cargo bench --offline`:
 
 - **Detection is best effort.** Without a fine-tuned NER model, free-text person names, street addresses, and unprefixed secrets are not detected.
 - **Local transcripts stay raw.** The coding agent reads the real values on your machine and stores them in its local session transcripts.
-- **Tool calls receive restored values.** Blindghost keeps secrets off the provider API, not away from a prompt-injected agent that runs a shell command.
+- **Direct shell exfiltration is out of reach.** The egress guard blocks *restored placeholders* from entering risky commands, not an agent that reads `.env` directly via `cat .env | curl ...` without using the model API. Pair with an OS sandbox and command approvals.
 
 ## Contributing
 

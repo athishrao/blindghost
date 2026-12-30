@@ -1,6 +1,7 @@
 pub mod config;
 pub mod dashboard;
 pub mod detect;
+pub mod egress;
 pub mod proxy;
 pub mod scan;
 pub mod scrub;
