@@ -6,7 +6,11 @@ use blindghost::config::{
     Config, DEFAULT_ANTHROPIC_UPSTREAM, DEFAULT_BIND_ADDR, DEFAULT_GEMINI_UPSTREAM,
     DEFAULT_OPENAI_UPSTREAM,
 };
-use blindghost::detect::ner::NerModeChoice;
+use blindghost::detect::ner::{NerMode, NerModeChoice};
+use blindghost::model::{
+    default_model_dir, default_model_mode, default_model_url, inspect_local_models, pull_model,
+    PullOptions,
+};
 use blindghost::proxy::start_proxy;
 use blindghost::scan::scan_path;
 use blindghost::selftest::run_proxy_self_test;
@@ -102,6 +106,53 @@ enum Commands {
         #[arg(long)]
         ner_model: Option<PathBuf>,
     },
+    /// Download, inspect, or locate optional local NER model bundles
+    Model {
+        #[command(subcommand)]
+        action: ModelCommands,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+enum ModelCommands {
+    /// Download a pre-trained NER model bundle into the local cache
+    Pull {
+        /// Download the macOS CoreML Blink bundle (default on Apple Silicon)
+        #[arg(long, conflicts_with = "onnx")]
+        blink: bool,
+        /// Download the cross-platform CPU INT8 ONNX bundle
+        #[arg(long, conflicts_with = "blink")]
+        onnx: bool,
+        /// Override the download URL (or set BLINDGHOST_MODEL_URL)
+        #[arg(long)]
+        url: Option<String>,
+        /// Optional expected SHA-256 hex digest to verify before extracting
+        #[arg(long)]
+        sha256: Option<String>,
+        /// Override the destination cache directory
+        #[arg(long)]
+        dest: Option<PathBuf>,
+    },
+    /// Show which local models, worker binary, and ANE support are available
+    Status,
+    /// Print the cache path for the selected model bundle
+    Path {
+        #[arg(long, conflicts_with = "onnx")]
+        blink: bool,
+        #[arg(long, conflicts_with = "blink")]
+        onnx: bool,
+    },
+}
+
+fn resolve_cli_model_dir(ner_model: Option<PathBuf>, ner_mode: CliNerMode) -> Option<PathBuf> {
+    if ner_model.is_some() {
+        return ner_model;
+    }
+    match ner_mode {
+        CliNerMode::Blink => default_model_dir(NerMode::Blink),
+        CliNerMode::Onnx => default_model_dir(NerMode::Standard),
+        CliNerMode::Auto => None,
+    }
 }
 
 #[tokio::main]
@@ -122,7 +173,7 @@ async fn main() -> ExitCode {
                 anthropic_upstream,
                 openai_upstream,
                 gemini_upstream,
-                ner_model,
+                ner_model: resolve_cli_model_dir(ner_model, ner_mode),
                 ner_mode: ner_mode.into(),
             };
             match start_proxy(cfg).await {
@@ -148,7 +199,7 @@ async fn main() -> ExitCode {
         } => {
             let cfg = Config {
                 anthropic_upstream,
-                ner_model,
+                ner_model: resolve_cli_model_dir(ner_model, ner_mode),
                 ner_mode: ner_mode.into(),
                 ..Config::default()
             };
@@ -168,7 +219,7 @@ async fn main() -> ExitCode {
         } => {
             let cfg = Config {
                 openai_upstream,
-                ner_model,
+                ner_model: resolve_cli_model_dir(ner_model, ner_mode),
                 ner_mode: ner_mode.into(),
                 ..Config::default()
             };
@@ -188,7 +239,7 @@ async fn main() -> ExitCode {
         } => {
             let cfg = Config {
                 gemini_upstream,
-                ner_model,
+                ner_model: resolve_cli_model_dir(ner_model, ner_mode),
                 ner_mode: ner_mode.into(),
                 ..Config::default()
             };
@@ -240,5 +291,105 @@ async fn main() -> ExitCode {
                 ExitCode::SUCCESS
             }
         }
+        Commands::Model { action } => match action {
+            ModelCommands::Pull {
+                blink,
+                onnx,
+                url,
+                sha256,
+                dest,
+            } => {
+                let mode = if blink {
+                    NerMode::Blink
+                } else if onnx {
+                    NerMode::Standard
+                } else {
+                    default_model_mode()
+                };
+                let mode_name = match mode {
+                    NerMode::Blink => "blink (CoreML ANE)",
+                    NerMode::Standard => "onnx (CPU INT8)",
+                };
+                let dest = match dest.or_else(|| default_model_dir(mode)) {
+                    Some(d) => d,
+                    None => {
+                        eprintln!("blindghost model pull error: could not determine cache directory (pass --dest)");
+                        return ExitCode::FAILURE;
+                    }
+                };
+                let url = url
+                    .or_else(|| std::env::var("BLINDGHOST_MODEL_URL").ok().filter(|s| !s.is_empty()))
+                    .unwrap_or_else(|| default_model_url(mode).to_string());
+                println!("Pulling {mode_name} model:");
+                println!("  from: {url}");
+                println!("  into: {}", dest.display());
+                match pull_model(&PullOptions {
+                    mode,
+                    url,
+                    sha256,
+                    dest,
+                }) {
+                    Ok(bundle) => {
+                        println!("Ready: {}", bundle.dir.display());
+                        match mode {
+                            NerMode::Blink => println!("Run with: blindghost claude --ner-mode blink"),
+                            NerMode::Standard => println!("Run with: blindghost claude --ner-mode onnx"),
+                        }
+                        ExitCode::SUCCESS
+                    }
+                    Err(err) => {
+                        eprintln!("blindghost model pull error: {err}");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+            ModelCommands::Status => {
+                let st = inspect_local_models();
+                println!("Apple Neural Engine: {}", if st.has_ane { "yes" } else { "no" });
+                println!(
+                    "ner_worker binary:   {}",
+                    st.ner_worker
+                        .as_deref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "not found".to_string())
+                );
+                println!(
+                    "Blink model (ANE):   {} ({})",
+                    if st.blink_ready { "ready" } else { "not cached" },
+                    st.blink_dir
+                        .as_deref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "unknown path".to_string())
+                );
+                println!(
+                    "ONNX model (CPU):    {} ({})",
+                    if st.onnx_ready { "ready" } else { "not cached" },
+                    st.onnx_dir
+                        .as_deref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "unknown path".to_string())
+                );
+                ExitCode::SUCCESS
+            }
+            ModelCommands::Path { blink, onnx } => {
+                let mode = if blink {
+                    NerMode::Blink
+                } else if onnx {
+                    NerMode::Standard
+                } else {
+                    default_model_mode()
+                };
+                match default_model_dir(mode) {
+                    Some(dir) => {
+                        println!("{}", dir.display());
+                        ExitCode::SUCCESS
+                    }
+                    None => {
+                        eprintln!("blindghost model path error: could not determine cache directory");
+                        ExitCode::FAILURE
+                    }
+                }
+            }
+        },
     }
 }

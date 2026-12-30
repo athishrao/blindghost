@@ -26,9 +26,16 @@ jobs:
         with:
           targets: ${{ matrix.target }}
       - run: cargo build --release --target ${{ matrix.target }}
+      - name: Build CoreML Blink worker (macOS)
+        if: runner.os == 'macOS'
+        run: swiftc swift/ner_worker.swift -O -o target/${{ matrix.target }}/release/ner_worker
       - run: |
           mkdir -p dist
-          tar -czf dist/blindghost-${{ matrix.target }}.tar.gz -C target/${{ matrix.target }}/release blindghost
+          if [ "${{ runner.os }}" = "macOS" ]; then
+            tar -czf dist/blindghost-${{ matrix.target }}.tar.gz -C target/${{ matrix.target }}/release blindghost ner_worker
+          else
+            tar -czf dist/blindghost-${{ matrix.target }}.tar.gz -C target/${{ matrix.target }}/release blindghost
+          fi
           shasum -a 256 dist/blindghost-${{ matrix.target }}.tar.gz > dist/blindghost-${{ matrix.target }}.tar.gz.sha256
       - uses: actions/upload-artifact@v4
         with:

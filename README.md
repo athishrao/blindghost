@@ -46,7 +46,7 @@ blindghost agy
 blindghost proxy --bind 127.0.0.1:8787
 ```
 
-When running, open **`http://127.0.0.1:<port>/__blindghost/`** for the local dashboard. It shows request counts, entities caught by rule, latency, and blocked requests (**zero raw secrets logged**), plus live controls to **pause/resume scrubbing**, toggle the **tool-call egress guard**, or **allowlist exact values** for the current session.
+When running, open **`http://127.0.0.1:<port>/__blindghost/`** for the local dashboard. It shows request counts, entities caught by rule, latency, blocked requests (**zero raw secrets logged**), and the active detector engine pill (`regex` / `blink · ANE` / `onnx · CPU`), plus live controls to **switch detector engines**, **pause/resume scrubbing**, toggle the **tool-call egress guard**, or **allowlist exact values** for the current session.
 
 To scan a repo for secrets covered by active rules (without printing raw values) or run synthetic probes through the real proxy:
 
@@ -54,6 +54,27 @@ To scan a repo for secrets covered by active rules (without printing raw values)
 blindghost scan .
 blindghost test
 ```
+
+### Local NER Models (Optional)
+
+Blindghost runs regex-only by default (0 MB, ~0.015 ms p50). To also catch free-text names, addresses, and unprefixed secrets:
+
+```bash
+# Check ANE availability, ner_worker binary, and cached models
+blindghost model status
+
+# Download the recommended model for this machine (Blink on Apple Silicon, ONNX elsewhere)
+blindghost model pull
+# Or explicitly:
+blindghost model pull --blink
+blindghost model pull --onnx
+
+# Run using the cached model (auto-detects ANE + ner_worker for Blink mode)
+blindghost claude --ner-mode blink
+blindghost claude --ner-model /path/to/model --ner-mode auto
+```
+
+Models are cached in `~/.cache/blindghost/models/{blink,onnx}` (respecting `XDG_CACHE_HOME`). You can override the download URL with `--url` or `BLINDGHOST_MODEL_URL`, and verify integrity with `--sha256 <hex>`.
 
 ## Supported Agents
 
