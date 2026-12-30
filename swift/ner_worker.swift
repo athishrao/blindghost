@@ -76,7 +76,11 @@ func argmaxPerToken(_ logits: MLMultiArray, seqLen: Int) -> [Int] {
             let val: Float
             switch logits.dataType {
             case .float16:
+                #if arch(arm64)
                 val = Float(ptr.assumingMemoryBound(to: Float16.self)[offset])
+                #else
+                val = logits[offset].floatValue
+                #endif
             case .float32:
                 val = ptr.assumingMemoryBound(to: Float32.self)[offset]
             case .double:
