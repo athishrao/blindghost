@@ -19,16 +19,31 @@ Detection is best-effort, not a guarantee. See [Known Limitations](#known-limita
 
 ## Quickstart
 
+### Homebrew (macOS & Linux)
+
+```bash
+brew tap athishrao/tap
+brew install blindghost
+```
+
+### Build from source
+
 ```bash
 cargo build --release
+```
 
+*(If building from source, replace `blindghost` below with `./target/release/blindghost`.)*
+
+### Run
+
+```bash
 # Run your coding CLI through an ephemeral local proxy (vault wiped on exit)
-./target/release/blindghost claude
-./target/release/blindghost codex
-./target/release/blindghost agy
+blindghost claude
+blindghost codex
+blindghost agy
 
 # Or run standalone with the local dashboard
-./target/release/blindghost proxy --bind 127.0.0.1:8787
+blindghost proxy --bind 127.0.0.1:8787
 ```
 
 When running, open **`http://127.0.0.1:<port>/__blindghost/`** for the local dashboard. It shows request counts, entities caught by rule, latency, and blocked requests (**zero raw secrets logged**), plus live controls to **pause/resume scrubbing**, toggle the **tool-call egress guard**, or **allowlist exact values** for the current session.
@@ -36,11 +51,9 @@ When running, open **`http://127.0.0.1:<port>/__blindghost/`** for the local das
 To scan a repo for secrets covered by active rules (without printing raw values) or run synthetic probes through the real proxy:
 
 ```bash
-./target/release/blindghost scan .
-./target/release/blindghost test
+blindghost scan .
+blindghost test
 ```
-
-*(Homebrew formula template lives at [Formula/blindghost.rb](Formula/blindghost.rb) and release builds are automated in [.github/workflows/release.yml](.github/workflows/release.yml).)*
 
 ## Supported Agents
 
