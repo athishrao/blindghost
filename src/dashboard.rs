@@ -4,6 +4,7 @@
 //! ghost mascot). By default shows **zero raw secrets**: only aggregate counts,
 //! rule IDs, request latency, blocked requests, and session controls
 //! (passthrough toggle + session allowlist to unhide specific strings).
+//! Requests from other websites are refused (see `proxy::handle_dashboard`).
 
 use std::collections::{BTreeMap, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -206,12 +207,18 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
     body { margin: 0; background: var(--bg); color: var(--text); font-family: var(--sans); line-height: 1.5; -webkit-font-smoothing: antialiased; }
     .nav { position: sticky; top: 0; background: rgba(16,16,20,.9); backdrop-filter: blur(10px); border-bottom: 1px solid var(--border); }
     .nav-inner, main { max-width: 1080px; margin: 0 auto; padding-inline: 1.5rem; }
-    .nav-inner { display: flex; align-items: center; gap: 0.75rem; min-height: 60px; }
+    .nav-inner { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; min-height: 60px; padding-block: 0.5rem; }
     .brand { display: inline-flex; align-items: center; gap: 0.55rem; font-weight: 700; font-size: 1.05rem; letter-spacing: -0.02em; }
     .brand img { width: 32px; height: 32px; border-radius: 8px; }
-    .pill { margin-left: auto; display: inline-flex; align-items: center; gap: 0.4rem; padding: 0.25rem 0.65rem; border-radius: 999px; font-family: var(--mono); font-size: 0.75rem; border: 1px solid var(--border); background: var(--surface); color: var(--mint); }
+    .pill { display: inline-flex; align-items: center; gap: 0.4rem; padding: 0.25rem 0.65rem; border-radius: 999px; font-family: var(--mono); font-size: 0.75rem; border: 1px solid var(--border); background: var(--surface); color: var(--mint); }
     .pill.off { color: var(--amber); border-color: rgba(245,185,66,.4); }
-    .pill.engine { margin-left: 0; color: var(--text); border-color: var(--border); background: var(--surface-2); }
+    .pill.down { color: var(--red); border-color: rgba(255,92,114,.45); }
+    .pill.guard { color: var(--amber); border-color: rgba(245,185,66,.4); }
+    .pill[hidden] { display: none; }
+    .stale { opacity: 0.45; }
+    .nowrap { white-space: nowrap; }
+    .pill-group { margin-left: auto; display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0.75rem; }
+    .pill.engine { color: var(--text); border-color: var(--border); background: var(--surface-2); }
     .pill.engine.blink { color: var(--mint); border-color: rgba(61,214,163,.4); }
     .pill.engine.onnx { color: var(--accent); border-color: rgba(37,117,255,.45); }
     .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 9px; overflow: hidden; margin-bottom: 0.75rem; }
@@ -226,8 +233,12 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
     .label { font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.1em; color: var(--muted); font-weight: 700; }
     .value { font-size: 1.9rem; font-weight: 700; font-family: var(--mono); margin-top: 0.2rem; letter-spacing: -0.03em; }
     .value.mint { color: var(--mint); } .value.red { color: var(--red); } .value.accent { color: var(--accent); }
-    .two-col { display: grid; grid-template-columns: 1.2fr 1fr; gap: 1rem; }
-    h2 { margin: 0 0 0.75rem; font-size: 0.95rem; letter-spacing: -0.01em; display: flex; align-items: center; justify-content: space-between; }
+    .controls-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem 1.25rem; margin-bottom: 0.85rem; }
+    .controls-group { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
+    .rules-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 0.5rem; }
+    .rule-item { display: flex; align-items: center; justify-content: space-between; padding: 0.45rem 0.7rem; border-radius: 9px; background: #111117; border: 1px solid var(--border); font-size: 0.82rem; font-family: var(--mono); }
+    .rule-item .count { color: var(--mint); font-weight: 700; }
+    h2 { margin: 0 0 0.75rem; font-size: 0.95rem; letter-spacing: -0.01em; display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 0.5rem; }
     .btn { padding: 0.45rem 0.9rem; border-radius: 9px; border: 1px solid var(--border); background: var(--surface-2); color: var(--text); font: inherit; font-size: 0.84rem; font-weight: 600; cursor: pointer; }
     .btn:hover { border-color: var(--accent); }
     .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
@@ -249,7 +260,7 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
     .b-passthrough { background: rgba(245,185,66,.16); color: var(--amber); }
     .b-blocked { background: rgba(255,92,114,.16); color: var(--red); }
     .muted { color: var(--muted); font-size: 0.85rem; }
-    @media (max-width: 820px) { .grid { grid-template-columns: repeat(2, 1fr); } .two-col { grid-template-columns: 1fr; } }
+    @media (max-width: 820px) { .grid { grid-template-columns: repeat(2, 1fr); } }
   </style>
 </head>
 <body>
@@ -258,7 +269,10 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
       <div class="brand"><img src="/__blindghost/mark.png" alt=""><span>Blindghost</span></div>
       <span class="muted mono" id="ver"></span>
       <span class="pill engine" id="engine-pill">engine: regex</span>
-      <span class="pill" id="mode-pill">● scrubbing active</span>
+      <div class="pill-group">
+        <span class="pill guard" id="guard-pill" hidden>● egress guard off</span>
+        <span class="pill" id="mode-pill">● scrubbing active</span>
+      </div>
     </div>
   </header>
 
@@ -270,34 +284,37 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
       <div class="card"><div class="label">Blocked</div><div class="value red" id="stat-blk">0</div></div>
     </section>
 
-    <section class="two-col">
-      <div class="card">
-        <h2>Session controls <span style="display:flex;gap:.45rem"><button class="btn" id="toggle-eg">Egress guard: on</button><button class="btn" id="toggle-pt">Pause scrubbing</button></span></h2>
-        <div class="muted" style="margin-bottom:.4rem">Detector engine</div>
-        <div class="seg" id="engine-switch" role="group" aria-label="Detector engine">
-          <button type="button" data-mode="regex">Regex</button>
-          <button type="button" data-mode="blink">Blink · ANE</button>
-          <button type="button" data-mode="onnx">ONNX · CPU</button>
+    <section class="card" id="controls">
+      <h2>Session controls <span style="display:flex;gap:.45rem"><button class="btn" id="toggle-eg">Egress guard: on</button><button class="btn" id="toggle-pt">Scrubbing: on</button></span></h2>
+      <div class="controls-bar">
+        <div class="controls-group">
+          <span class="muted" style="font-size:.8rem">Detector engine</span>
+          <div class="seg" id="engine-switch" role="group" aria-label="Detector engine" style="margin-bottom:0">
+            <button type="button" data-mode="regex">Regex</button>
+            <button type="button" data-mode="blink">Blink · ANE</button>
+            <button type="button" data-mode="onnx">ONNX · CPU</button>
+          </div>
         </div>
-        <div class="muted" style="margin-bottom:.75rem">Allowlist exact values to leave unhidden for this session only (in memory, wiped on exit).</div>
-        <form class="row" id="allow-form">
-          <input type="text" id="allow-input" placeholder="e.g. dev@example.test or fake_key_123" autocomplete="off">
-          <button class="btn primary" type="submit">Allow</button>
-        </form>
-        <div class="chips" id="allow-list"></div>
+        <span class="muted" style="font-size:.8rem">Allowlist exact values for this session only (in memory, wiped on exit).</span>
       </div>
+      <div class="muted" id="engine-note" style="margin-bottom:.75rem" hidden></div>
+      <form class="row" id="allow-form">
+        <input type="text" id="allow-input" placeholder="e.g. dev@example.test or fake_key_123" autocomplete="off">
+        <button class="btn primary" type="submit">Allow</button>
+      </form>
+      <div class="chips" id="allow-list"></div>
+    </section>
 
-      <div class="card">
-        <h2>Caught by rule</h2>
-        <table id="rules-table"><thead><tr><th>Rule</th><th style="text-align:right">Count</th></tr></thead><tbody></tbody></table>
-      </div>
+    <section class="card">
+      <h2>Caught by rule <span class="muted mono" id="rules-count"></span></h2>
+      <div class="rules-grid" id="rules-grid"><span class="muted">No entities replaced yet.</span></div>
     </section>
 
     <section class="card">
       <h2>Recent requests <span class="muted mono">zero raw content logged</span></h2>
       <div style="overflow-x:auto">
         <table id="recent-table">
-          <thead><tr><th>ID</th><th>Provider</th><th>Path</th><th>Status</th><th style="text-align:right">Replaced</th><th style="text-align:right">Latency</th></tr></thead>
+          <thead><tr><th>Time</th><th>ID</th><th>Provider</th><th>Path</th><th>Status</th><th style="text-align:right">Replaced</th><th style="text-align:right">Scrub time</th></tr></thead>
           <tbody></tbody>
         </table>
       </div>
@@ -308,10 +325,30 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
     const el = id => document.getElementById(id);
     const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 
+    // Rewrite only on change, so focus and text selection survive the poll.
+    const rendered = new Map();
+    function render(node, html) {
+      if (rendered.get(node) === html) return;
+      rendered.set(node, html);
+      node.innerHTML = html;
+    }
+
+    function setOffline(offline) {
+      el('controls').inert = offline;
+      document.querySelector('main').classList.toggle('stale', offline);
+      if (offline) {
+        el('mode-pill').textContent = '● proxy unreachable';
+        el('mode-pill').className = 'pill down';
+        el('guard-pill').hidden = true;
+      }
+    }
+
     async function refresh() {
       try {
-        const res = await fetch('/__blindghost/api/status');
+        const res = await fetch('/__blindghost/api/status', { signal: AbortSignal.timeout(3000) });
+        if (!res.ok) throw new Error('status ' + res.status);
         const d = await res.json();
+        setOffline(false);
         el('ver').textContent = 'v' + d.version;
         el('stat-req').textContent = d.total_requests;
         el('stat-rep').textContent = d.total_replacements;
@@ -328,20 +365,24 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
           egBtn.className = 'btn warn';
           egBtn.dataset.on = '0';
         }
+        egBtn.title = d.egress_guard ? 'Click to turn the egress guard off' : 'Click to turn the egress guard on';
+        el('guard-pill').hidden = d.egress_guard;
 
         const pill = el('mode-pill');
         const btn = el('toggle-pt');
         if (d.passthrough) {
           pill.textContent = '● passthrough (paused)';
           pill.className = 'pill off';
-          btn.textContent = 'Resume scrubbing';
-          btn.className = 'btn primary';
+          btn.textContent = 'Scrubbing: paused';
+          btn.className = 'btn warn';
         } else {
           pill.textContent = '● scrubbing active';
           pill.className = 'pill';
-          btn.textContent = 'Pause scrubbing';
-          btn.className = 'btn warn';
+          btn.textContent = 'Scrubbing: on';
+          btn.className = 'btn';
         }
+        btn.title = d.passthrough ? 'Click to resume scrubbing' : 'Click to pause scrubbing';
+        btn.dataset.paused = d.passthrough ? '1' : '0';
 
         const modeLabels = { regex: 'regex', blink: 'blink · ANE', onnx: 'onnx · CPU' };
         const ep = el('engine-pill');
@@ -356,34 +397,42 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
           b.title = ok ? ('Switch to ' + modeLabels[m]) : (m === 'blink' ? 'Not loaded (start with --ner-model <dir> on Apple Silicon with ner_worker)' : 'Not loaded in this session');
           b.className = (m === curMode) ? ('active ' + m) : '';
         });
+        const missing = ['blink', 'onnx'].filter(m => !avail.has(m)).map(m => modeLabels[m]);
+        el('engine-note').hidden = !missing.length;
+        el('engine-note').textContent = missing.join(' and ') + ' not loaded. Start with --ner-model <dir> to enable a local model.';
 
         const allow = el('allow-list');
-        allow.innerHTML = d.allowlist.length
+        render(allow, d.allowlist.length
           ? d.allowlist.map(v => `<span class="chip">${esc(v)} <button title="Remove" data-rm="${esc(v)}">&times;</button></span>`).join('')
-          : '<span class="muted">None</span>';
-        allow.querySelectorAll('[data-rm]').forEach(b => b.onclick = () => updateAllow('remove', b.dataset.rm));
+          : '<span class="muted">None</span>');
 
-        const rb = el('rules-table').querySelector('tbody');
+        const rg = el('rules-grid');
         const entries = Object.entries(d.counts_by_rule).sort((a,b) => b[1]-a[1]);
-        rb.innerHTML = entries.length
-          ? entries.map(([k,v]) => `<tr><td class="mono">${esc(k)}</td><td class="mono" style="text-align:right">${v}</td></tr>`).join('')
-          : '<tr><td colspan="2" class="muted">No entities replaced yet.</td></tr>';
+        el('rules-count').textContent = entries.length ? (entries.length + (entries.length === 1 ? ' rule' : ' rules') + ' matched') : '';
+        render(rg, entries.length
+          ? entries.map(([k,v]) => `<div class="rule-item"><span>${esc(k)}</span><span class="count">${v}</span></div>`).join('')
+          : '<span class="muted">No entities replaced yet.</span>');
 
         const tb = el('recent-table').querySelector('tbody');
-        tb.innerHTML = d.recent.length
+        render(tb, d.recent.length
           ? d.recent.map(r => {
               const cls = r.status.startsWith('blocked') ? 'b-blocked' : ('b-' + r.status);
+              const time = new Date(r.timestamp_ms).toLocaleTimeString([], { hour12: false });
+              const scrubTime = r.status.startsWith('blocked') || r.status === 'passthrough' ? '—' : r.latency_ms.toFixed(2) + ' ms';
               return `<tr>
-                <td class="mono muted">${esc(r.id)}</td>
+                <td class="mono nowrap">${time}</td>
+                <td class="mono muted nowrap">${esc(r.id)}</td>
                 <td>${esc(r.provider)}</td>
                 <td class="mono">${esc(r.path)}</td>
-                <td><span class="badge ${cls}">${esc(r.status)}</span></td>
+                <td><span class="badge nowrap ${cls}">${esc(r.status)}</span></td>
                 <td class="mono" style="text-align:right">${r.replacements}</td>
-                <td class="mono" style="text-align:right">${r.latency_ms.toFixed(2)} ms</td>
+                <td class="mono" style="text-align:right">${scrubTime}</td>
               </tr>`;
             }).join('')
-          : '<tr><td colspan="6" class="muted">Waiting for requests…</td></tr>';
-      } catch {}
+          : '<tr><td colspan="7" class="muted">Waiting for requests…</td></tr>');
+      } catch {
+        setOffline(true);
+      }
     }
 
     async function updateAllow(action, value) {
@@ -394,6 +443,11 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
       });
       refresh();
     }
+
+    el('allow-list').onclick = e => {
+      const b = e.target.closest('[data-rm]');
+      if (b) updateAllow('remove', b.dataset.rm);
+    };
 
     el('toggle-eg').onclick = async () => {
       const enabled = el('toggle-eg').dataset.on !== '1';
@@ -406,7 +460,7 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
     };
 
     el('toggle-pt').onclick = async () => {
-      const paused = el('mode-pill').classList.contains('off');
+      const paused = el('toggle-pt').dataset.paused === '1';
       await fetch('/__blindghost/api/passthrough', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},

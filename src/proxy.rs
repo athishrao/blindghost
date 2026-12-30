@@ -257,12 +257,40 @@ pub async fn start_proxy(config: Config) -> Result<(SocketAddr, JoinHandle<()>),
     Ok((local_addr, handle))
 }
 
+/// The dashboard API can switch protection off and lists allowlisted values, so
+/// other websites must not reach it. A `Host` that is a domain name other than
+/// `localhost` is refused (DNS rebinding), as is any `Origin` other than the
+/// dashboard's own (cross-site requests).
+fn is_trusted_dashboard_request(headers: &hyper::HeaderMap) -> bool {
+    let Some(host) = headers.get(HOST).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let is_local_name = host
+        .parse::<hyper::http::uri::Authority>()
+        .map(|authority| {
+            let name = authority.host().trim_start_matches('[').trim_end_matches(']');
+            name.eq_ignore_ascii_case("localhost") || name.parse::<std::net::IpAddr>().is_ok()
+        })
+        .unwrap_or(false);
+    let is_same_origin = headers.get(hyper::header::ORIGIN).map_or(true, |origin| {
+        origin.to_str().ok() == Some(format!("http://{host}").as_str())
+    });
+    is_local_name && is_same_origin
+}
+
 async fn handle_dashboard(
     req: Request<Incoming>,
     state: Arc<ProxyState>,
 ) -> Response<ProxyBody> {
     let path = req.uri().path().to_string();
     let method = req.method().clone();
+
+    if !is_trusted_dashboard_request(req.headers()) {
+        return json_response(
+            StatusCode::FORBIDDEN,
+            serde_json::json!({ "error": "dashboard is only available from its own local address" }),
+        );
+    }
 
     if let Some(resp) = handle_dashboard_static(&method, &path) {
         return resp;
