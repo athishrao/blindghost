@@ -1,4 +1,6 @@
 pub mod config;
+pub mod detect;
+pub mod vault;
 
 /// Library version reported by CLI and audit receipts.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
