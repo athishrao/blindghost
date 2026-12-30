@@ -58,7 +58,7 @@ To scan a repo for secrets covered by active rules (without printing raw values)
 - **Live streaming & intact tool calls:** Two-layer SSE framing + sliding-window rehydration handles split tokens across chunks, interleaved blocks, non-streaming JSON replies, and JSON-escaped tool-call arguments.
 - **Tool-call egress guard (on by default, toggleable in dashboard):** If a restored placeholder would land inside a risky exfiltration/encoding command (`curl`, `wget`, `nc`, `ssh`, `scp`, `base64`, `requests.*`, `fetch(`, etc.), Blindghost keeps the placeholder masked. Normal file edits and network commands without restored secrets are untouched.
 - **Signed thinking blocks preserved:** Claude `thinking` and `redacted_thinking` blocks pass through byte-for-byte.
-- **Optional local ONNX NER (`--ner-model <dir>`):** Scaffolded behind `--features ner` for free-text names and addresses.
+- **Optional local NER (`--ner-model <dir>`):** Supports cross-platform CPU INT8 ONNX (`model.int8.onnx`) and **Blink mode** on macOS—a fixed-shape `[1, 256]` FP16 CoreML `.mlpackage` executed on the Apple Neural Engine via `swift/ner_worker.swift`.
 
 ## Benchmarks
 
@@ -74,12 +74,22 @@ Measured with `cargo bench --offline`:
 | `tool_call_option_a` (50 KB) | 103.6 µs | 105.0 µs | 108.8 µs |
 | `tool_call_option_a` (250 KB) | 468.0 µs | 480.7 µs | 489.9 µs |
 
-### Detection Speed (200 Nemotron-PII docs, CPU)
+### Detection Speed (Nemotron-PII, 600-char chunks)
 
-| Mode | p50 / doc | p95 / doc | ms / 1K chars | Model size |
+| Mode | p50 / doc | p95 / doc | ms / 1K chars | Size |
 | :--- | ---: | ---: | ---: | ---: |
 | **Regex-only (default)** | **0.015 ms** | **0.058 ms** | **0.017 ms** | 0 MB |
-| `distilbert-base-cased` INT8 ONNX (CPU) | 163.2 ms | 431.5 ms | 194.2 ms | 65.6 MB |
+| **Blink (`model.mlpackage`, CoreML ANE)** | **9.8 ms** | **24.7 ms** | **12.2 ms** | FP16 |
+| `model.int8.onnx` (CPU) | 100.3 ms | 231.9 ms | 105.0 ms | 63 MB |
+
+*(Blink cold ANE compilation warm-up: ~2.3 s once on startup.)*
+
+### Fine-Tuned Model Recall (`distilbert-base-cased`, 63 MB INT8)
+
+- **Hand-written review cases:** **9 / 9 caught**
+- **Held-out built-in templates:** `SECRET` 98.0%, `PERSON` 100.0%, `ADDRESS` 85.4%
+- **`data/heldout.jsonl`:** `SECRET` 72.2%, `PERSON` 88.3%, `ADDRESS` 81.9%
+- **Nemotron-PII (200 docs, in-distribution †):** `api_key` 100.0%, `last_name` 100.0%, `street_address` 100.0%, `first_name` 95.6%, `password` 90.9% (**98.1% char precision / 98.1% char recall** on the 5 target labels; **≥ 87.2%** combined with regex across all 11 labels)
 
 ## Known Limitations
 

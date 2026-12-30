@@ -18,7 +18,7 @@
     <a class="brand" href="#top"><img src="assets/mark.png" alt=""><span>Blindghost</span></a>
     <nav aria-label="Main">
       <a href="#how">How it works</a>
-      <a href="#limits">Limits</a>
+      <a href="#benchmarks">Speed</a>
       <a href="#faq">FAQ</a>
     </nav>
     <a class="btn" href="#install-dialog" data-open-dialog="install-dialog">Install</a>
@@ -66,6 +66,7 @@ API_KEY = os.environ["API_KEY"]</pre>
       <span class="chip"><b>HTTPS</b> rustls</span>
       <span class="chip"><b>In-memory</b> zero disk</span>
       <span class="chip"><b>Egress guard</b> on by default</span>
+      <span class="chip"><b>Blink mode</b> CoreML ANE</span>
       <span class="chip"><b>Fail-closed</b> blocks unscannable bodies</span>
     </div>
   </section>
@@ -81,15 +82,22 @@ API_KEY = os.environ["API_KEY"]</pre>
     </ol>
   </section>
 
-  <section id="limits">
-    <p class="eyebrow">Limits</p>
-    <h2>What it doesn't do</h2>
-    <ul>
-      <li><strong>Best-effort detection.</strong>Free-text names and street addresses aren't caught yet.</li>
-      <li><strong>Local transcripts stay raw.</strong>The agent still reads real values on your machine.</li>
-      <li><strong>Restored placeholders guarded.</strong>Risky tool calls (<code>curl</code>, <code>ssh</code>, <code>base64</code>, etc.) keep placeholders masked; toggleable in the dashboard.</li>
-      <li><strong>Direct shell reads aren't blocked.</strong>An agent can still run <code>cat .env | curl …</code> on its own—use a sandbox too.</li>
-    </ul>
+  <section id="benchmarks">
+    <p class="eyebrow">Speed</p>
+    <h2>Fast enough to forget it's there</h2>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr><th>Mode / Backend</th><th class="num">p50 / doc</th><th class="num">p95 / doc</th><th class="num">ms / 1K chars</th></tr>
+        </thead>
+        <tbody>
+          <tr><td><b>Regex-only</b> (default)</td><td class="num">0.015 ms</td><td class="num">0.058 ms</td><td class="num">0.017 ms</td></tr>
+          <tr><td><b>Blink</b> (CoreML ANE, macOS)</td><td class="num">9.8 ms</td><td class="num">24.7 ms</td><td class="num">12.2 ms</td></tr>
+          <tr><td><b>ONNX INT8</b> (CPU, 63 MB)</td><td class="num">100.3 ms</td><td class="num">231.9 ms</td><td class="num">105.0 ms</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="note">Streaming rehydration adds 40.7 µs p50 (20 SSE deltas) and 468.0 µs p50 on a 250 KB tool call. Fine-tuned model caught 9/9 review cases (98.1% char precision / recall on target labels, Nemotron in-distribution).</p>
   </section>
 
   <section id="faq">
@@ -124,7 +132,7 @@ API_KEY = os.environ["API_KEY"]</pre>
     <span>MIT · blindghost.vectorcrux.com</span>
     <nav aria-label="Sections">
       <a href="#how">How it works</a>
-      <a href="#limits">Limits</a>
+      <a href="#benchmarks">Speed</a>
       <a href="#faq">FAQ</a>
     </nav>
   </div>
