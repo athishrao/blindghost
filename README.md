@@ -7,7 +7,7 @@ A single-binary Rust local proxy that sits in front of AI coding CLIs (**Claude 
 
 ## Status
 
-Currently at **Checkpoint 1** (project scaffold, config, and synthetic fixtures).
+Currently at **Checkpoint 5** (latency benchmark gate complete — **staying on Option A**, sub-0.5 ms p99 even on 250 KB tool calls).
 
 ## Development
 
