@@ -24,6 +24,7 @@ use tokio::task::JoinHandle;
 use crate::config::Config;
 use crate::detect::Detector;
 use crate::scrub::scrub_json_payload;
+use crate::sse::StreamRehydrator;
 use crate::vault::Vault;
 
 #[derive(Debug, Error)]
@@ -267,14 +268,35 @@ async fn forward_request(
 
     let upstream_resp = sender.send_request(out_req).await?;
     let (resp_parts, resp_body) = upstream_resp.into_parts();
-    let resp_bytes = collect_body(resp_body).await?;
+    let mut resp_bytes = collect_body(resp_body).await?;
+
+    let is_sse = resp_parts
+        .headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_ascii_lowercase().contains("text/event-stream"))
+        .unwrap_or(false);
+
+    if is_sse && !resp_bytes.is_empty() {
+        let mut rehydrator = StreamRehydrator::new("req");
+        let vault = state.vault.lock().expect("vault mutex poisoned");
+        let mut rehydrated = rehydrator.push_chunk(&resp_bytes, &vault);
+        rehydrated.extend_from_slice(&rehydrator.finish(&vault));
+        resp_bytes = rehydrated;
+    }
 
     let mut resp_builder = Response::builder().status(resp_parts.status);
     for (name, value) in &resp_parts.headers {
         if name == CONNECTION {
             continue;
         }
+        if is_sse && name == CONTENT_LENGTH {
+            continue;
+        }
         resp_builder = resp_builder.header(name, value);
+    }
+    if is_sse {
+        resp_builder = resp_builder.header(CONTENT_LENGTH, resp_bytes.len().to_string());
     }
 
     Ok(resp_builder.body(FullBytesBody::from_vec(resp_bytes))?)

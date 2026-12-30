@@ -2,6 +2,8 @@ pub mod config;
 pub mod detect;
 pub mod proxy;
 pub mod scrub;
+pub mod sse;
+pub mod tool_calls;
 pub mod vault;
 
 /// Library version reported by CLI and audit receipts.
