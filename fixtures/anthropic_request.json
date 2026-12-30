@@ -1,0 +1,40 @@
+{
+  "model": "claude-sonnet-4-20250514",
+  "max_tokens": 1024,
+  "stream": true,
+  "system": [
+    {
+      "type": "text",
+      "text": "Project CLAUDE.md context: workspace owned by dr.elena.vance@example-health.test. Default test patient MRN-00482917. Never leak AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE."
+    }
+  ],
+  "messages": [
+    {
+      "role": "user",
+      "content": "Debug the parser error for patient SSN 123-45-6789 (phone: 415-555-0199) and check why API call with sk-ant-api03-SYNTHETIC00000000000000000000000000000000 failed."
+    },
+    {
+      "role": "assistant",
+      "content": [
+        {
+          "type": "tool_use",
+          "id": "toolu_01_synthetic",
+          "name": "read_file",
+          "input": {
+            "path": "logs/intake.log"
+          }
+        }
+      ]
+    },
+    {
+      "role": "user",
+      "content": [
+        {
+          "type": "tool_result",
+          "tool_use_id": "toolu_01_synthetic",
+          "content": "ERROR record MRN-00482917 ssn=123-45-6789 contact=dr.elena.vance@example-health.test status=timeout"
+        }
+      ]
+    }
+  ]
+}

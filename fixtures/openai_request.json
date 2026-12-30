@@ -1,0 +1,16 @@
+{
+  "model": "gpt-4.1",
+  "stream": true,
+  "instructions": "Repo context: internal billing service. On-call email: ops.team@example-fintech.test. Test key: sk-proj-SYNTHETIC11111111111111111111111111111111.",
+  "messages": [
+    {
+      "role": "user",
+      "content": "Why did the webhook retry fail for SSN 987-65-4321 and callback 212-555-0142?"
+    },
+    {
+      "role": "tool",
+      "tool_call_id": "call_01_synthetic",
+      "content": "{\"patient_mrn\":\"MRN-99102488\",\"email\":\"ops.team@example-fintech.test\",\"ip\":\"10.24.18.92\"}"
+    }
+  ]
+}

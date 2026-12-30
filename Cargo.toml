@@ -1,0 +1,20 @@
+[package]
+name = "blindfold"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency local PHI/PII/secret scrubber proxy for AI coding agents"
+homepage = "https://blindfold.vectorcrux.com"
+
+[dependencies]
+tokio = { version = "1", features = ["full"] }
+hyper = { version = "1", features = ["full"] }
+hyper-util = { version = "0.1", features = ["full"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = "0.26"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+clap = { version = "4", features = ["derive"] }
+thiserror = "2"
+tracing = "0.1"

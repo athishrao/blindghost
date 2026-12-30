@@ -1,0 +1,12 @@
+data: {"id":"chatcmpl_synth_01","choices":[{"index":0,"delta":{"content":"Contact __P"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl_synth_01","choices":[{"index":0,"delta":{"content":"HI_c3d4e5__ about "},"finish_reason":null}]}
+
+data: {"id":"chatcmpl_synth_01","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_synth_01","function":{"name":"write_note","arguments":"{\"text\":\"quote: \\\"__PHI_"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl_synth_01","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"a1b2c3__\\\"\\nend\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl_synth_01","choices":[{"index":0,"delta":{"content":"the issue."},"finish_reason":"tool_calls"}]}
+
+data: [DONE]
+
