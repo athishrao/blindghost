@@ -245,3 +245,53 @@ fn stream_rehydrator_handles_openai_done_and_tool_calls() {
     let parsed_args: Value = serde_json::from_str(&found_tool_args.unwrap()).unwrap();
     assert_eq!(parsed_args["note"], note);
 }
+
+#[test]
+fn stream_rehydrator_handles_codex_responses_api_events() {
+    let mut vault = Vault::with_seed(55);
+    let secret = "postgres://app:hunter2@db.internal:5432/prod";
+    let tok = vault.tokenize(secret);
+    let args_tok = vault.tokenize("DB_PASSWORD=topsecretvalue");
+
+    let ev1 = serde_json::json!({
+        "type": "response.output_text.delta",
+        "output_index": 0,
+        "delta": format!("URL: {}", &tok[..5])
+    });
+    let ev2 = serde_json::json!({
+        "type": "response.output_text.delta",
+        "output_index": 0,
+        "delta": format!("{} ok", &tok[5..])
+    });
+    let ev3 = serde_json::json!({
+        "type": "response.function_call_arguments.delta",
+        "output_index": 1,
+        "delta": format!("{{\"env\":\"{}", &args_tok[..6])
+    });
+    let ev4 = serde_json::json!({
+        "type": "response.function_call_arguments.done",
+        "output_index": 1,
+        "arguments": format!("{{\"env\":\"{args_tok}\"}}")
+    });
+    let ev5 = serde_json::json!({
+        "type": "response.completed"
+    });
+
+    let sse = format!(
+        "event: response.output_text.delta\ndata: {ev1}\n\n\
+event: response.output_text.delta\ndata: {ev2}\n\n\
+event: response.function_call_arguments.delta\ndata: {ev3}\n\n\
+event: response.function_call_arguments.done\ndata: {ev4}\n\n\
+event: response.completed\ndata: {ev5}\n\n"
+    );
+
+    let mut rehydrator = StreamRehydrator::new("req-codex");
+    let mut out = rehydrator.push_chunk(sse.as_bytes(), &vault);
+    out.extend_from_slice(&rehydrator.finish(&vault));
+    let out_str = String::from_utf8(out).unwrap();
+
+    assert!(out_str.contains(secret));
+    assert!(out_str.contains("DB_PASSWORD=topsecretvalue"));
+    assert!(!out_str.contains(&tok));
+    assert!(!out_str.contains(&args_tok));
+}

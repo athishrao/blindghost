@@ -1,25 +1,33 @@
-//! Local HTTP forward proxy powered by `tokio` + `hyper`.
+//! Local HTTP/HTTPS forward proxy powered by `tokio` + `hyper` + `rustls`.
 //!
-//! Routes Anthropic (`ANTHROPIC_BASE_URL`) and OpenAI-compatible requests to
-//! their configured upstreams, strips `Accept-Encoding` and stale
-//! `Content-Length`, and scrubs sensitive PHI/PII/secrets in outbound JSON.
+//! - Supports real HTTPS upstreams via `tokio-rustls` + `webpki-roots`.
+//! - Streams SSE responses live through `StreamRehydrator` chunk by chunk.
+//! - Fails closed: blocks non-empty compressed, non-JSON, or unparseable
+//!   request bodies instead of forwarding them unscanned.
 
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
-use hyper::header::{HeaderValue, ACCEPT_ENCODING, CONNECTION, CONTENT_LENGTH, CONTENT_TYPE, HOST};
+use hyper::header::{
+    HeaderValue, ACCEPT_ENCODING, CONNECTION, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST,
+};
 use hyper::server::conn::http1 as server_http1;
 use hyper::service::service_fn;
 use hyper::{Request, Response, StatusCode, Uri};
 use hyper_util::rt::TokioIo;
+use rustls::pki_types::ServerName;
+use rustls::{ClientConfig, RootCertStore};
 use serde_json::Value;
 use thiserror::Error;
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 use tokio::task::JoinHandle;
+use tokio_rustls::TlsConnector;
 
 use crate::config::Config;
 use crate::detect::Detector;
@@ -33,73 +41,124 @@ pub enum ProxyError {
     Io(#[from] std::io::Error),
     #[error("invalid upstream URL '{0}'")]
     InvalidUpstream(String),
-    #[error("upstream HTTPS transport requires a root cert store (not yet wired in Checkpoint 3)")]
-    HttpsRootStoreMissing,
+    #[error("invalid TLS server name '{0}'")]
+    InvalidServerName(String),
+    #[error("blocked compressed request body (Content-Encoding: {0})")]
+    CompressedRequestBlocked(String),
+    #[error("blocked non-JSON request body (Content-Type: {0})")]
+    NonJsonRequestBlocked(String),
+    #[error("blocked unparseable JSON request body")]
+    InvalidJsonRequestBlocked,
     #[error("hyper error: {0}")]
     Hyper(#[from] hyper::Error),
     #[error("HTTP error: {0}")]
     Http(#[from] hyper::http::Error),
 }
 
+impl ProxyError {
+    fn status_code(&self) -> StatusCode {
+        match self {
+            ProxyError::CompressedRequestBlocked(_) | ProxyError::NonJsonRequestBlocked(_) => {
+                StatusCode::UNSUPPORTED_MEDIA_TYPE
+            }
+            ProxyError::InvalidJsonRequestBlocked => StatusCode::BAD_REQUEST,
+            _ => StatusCode::BAD_GATEWAY,
+        }
+    }
+}
+
 /// Shared proxy state scoped to a single CLI session.
 pub struct ProxyState {
     pub config: Config,
     pub detector: Detector,
-    pub vault: Mutex<Vault>,
+    pub vault: Arc<Mutex<Vault>>,
+    pub tls_connector: TlsConnector,
+    pub next_request_id: AtomicU64,
 }
 
 impl ProxyState {
     pub fn new(config: Config) -> Self {
+        let mut root_store = RootCertStore::empty();
+        root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let tls_config = ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("ring TLS provider supports default protocol versions")
+            .with_root_certificates(root_store)
+            .with_no_client_auth();
+
         Self {
             config,
             detector: Detector::new(),
-            vault: Mutex::new(Vault::new()),
+            vault: Arc::new(Mutex::new(Vault::new())),
+            tls_connector: TlsConnector::from(Arc::new(tls_config)),
+            next_request_id: AtomicU64::new(1),
         }
+    }
+
+    fn next_req_id(&self) -> String {
+        let id = self.next_request_id.fetch_add(1, Ordering::Relaxed);
+        format!("req-{id}")
     }
 }
 
-/// Minimal full-buffer body implementing `hyper::body::Body` with zero extra crates.
-#[derive(Debug, Clone)]
-pub struct FullBytesBody {
-    data: Option<Bytes>,
+/// Body type supporting both exact buffered responses and live streaming SSE.
+pub enum ProxyBody {
+    Full(Option<Bytes>),
+    Stream(mpsc::Receiver<Result<Frame<Bytes>, Infallible>>),
 }
 
-impl FullBytesBody {
-    pub fn new(bytes: Bytes) -> Self {
+impl ProxyBody {
+    pub fn full(bytes: Bytes) -> Self {
         if bytes.is_empty() {
-            Self { data: None }
+            Self::Full(None)
         } else {
-            Self { data: Some(bytes) }
+            Self::Full(Some(bytes))
         }
     }
 
     pub fn from_vec(vec: Vec<u8>) -> Self {
-        Self::new(Bytes::from(vec))
+        Self::full(Bytes::from(vec))
     }
 
     pub fn empty() -> Self {
-        Self { data: None }
+        Self::Full(None)
+    }
+
+    pub fn stream(rx: mpsc::Receiver<Result<Frame<Bytes>, Infallible>>) -> Self {
+        Self::Stream(rx)
     }
 }
 
-impl Body for FullBytesBody {
+impl Body for ProxyBody {
     type Data = Bytes;
     type Error = Infallible;
 
     fn poll_frame(
-        mut self: Pin<&mut Self>,
-        _cx: &mut Context<'_>,
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        Poll::Ready(self.data.take().map(|b| Ok(Frame::data(b))))
+        match self.get_mut() {
+            ProxyBody::Full(opt) => Poll::Ready(opt.take().map(|b| Ok(Frame::data(b)))),
+            ProxyBody::Stream(rx) => rx.poll_recv(cx),
+        }
     }
 
     fn is_end_stream(&self) -> bool {
-        self.data.is_none()
+        match self {
+            ProxyBody::Full(opt) => opt.is_none(),
+            ProxyBody::Stream(_) => false,
+        }
     }
 
     fn size_hint(&self) -> SizeHint {
-        let len = self.data.as_ref().map(|b| b.len() as u64).unwrap_or(0);
-        SizeHint::with_exact(len)
+        match self {
+            ProxyBody::Full(opt) => {
+                let len = opt.as_ref().map(|b| b.len() as u64).unwrap_or(0);
+                SizeHint::with_exact(len)
+            }
+            ProxyBody::Stream(_) => SizeHint::default(),
+        }
     }
 }
 
@@ -134,20 +193,21 @@ pub async fn start_proxy(config: Config) -> Result<(SocketAddr, JoinHandle<()>),
 async fn handle_request(
     req: Request<Incoming>,
     state: Arc<ProxyState>,
-) -> Result<Response<FullBytesBody>, Infallible> {
+) -> Result<Response<ProxyBody>, Infallible> {
     match forward_request(req, state).await {
         Ok(resp) => Ok(resp),
         Err(err) => {
+            let status = err.status_code();
             let body = serde_json::json!({
                 "error": "blindfold_proxy_error",
                 "message": err.to_string(),
             })
             .to_string();
             let resp = Response::builder()
-                .status(StatusCode::BAD_GATEWAY)
+                .status(status)
                 .header(CONTENT_TYPE, "application/json")
                 .header(CONTENT_LENGTH, body.len().to_string())
-                .body(FullBytesBody::from_vec(body.into_bytes()))
+                .body(ProxyBody::from_vec(body.into_bytes()))
                 .unwrap();
             Ok(resp)
         }
@@ -166,13 +226,15 @@ pub fn resolve_upstream<'a>(config: &'a Config, path_and_query: &'a str) -> (&'a
         || path_and_query.starts_with("/v1/responses")
     {
         (&config.openai_upstream, path_and_query)
+    } else if path_and_query.starts_with("/responses") {
+        // Normalize bare `/responses` to `/v1/responses` for OpenAI/Codex.
+        (&config.openai_upstream, "/v1/responses")
     } else {
         (&config.anthropic_upstream, path_and_query)
     }
 }
 
 async fn collect_body(mut body: Incoming) -> Result<Vec<u8>, hyper::Error> {
-    use hyper::body::Body as _;
     let mut out = Vec::new();
     while let Some(frame) = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await {
         let frame = frame?;
@@ -183,10 +245,40 @@ async fn collect_body(mut body: Incoming) -> Result<Vec<u8>, hyper::Error> {
     Ok(out)
 }
 
+async fn send_upstream(
+    state: &ProxyState,
+    scheme: &str,
+    host: &str,
+    port: u16,
+    req: Request<ProxyBody>,
+) -> Result<Response<Incoming>, ProxyError> {
+    let addr = format!("{host}:{port}");
+    let tcp = TcpStream::connect(&addr).await?;
+
+    if scheme == "https" {
+        let server_name = ServerName::try_from(host.to_string())
+            .map_err(|_| ProxyError::InvalidServerName(host.to_string()))?;
+        let tls = state.tls_connector.connect(server_name, tcp).await?;
+        let io = TokioIo::new(tls);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        Ok(sender.send_request(req).await?)
+    } else {
+        let io = TokioIo::new(tcp);
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        Ok(sender.send_request(req).await?)
+    }
+}
+
 async fn forward_request(
     req: Request<Incoming>,
     state: Arc<ProxyState>,
-) -> Result<Response<FullBytesBody>, ProxyError> {
+) -> Result<Response<ProxyBody>, ProxyError> {
     let (parts, incoming_body) = req.into_parts();
     let path_and_query = parts
         .uri
@@ -199,76 +291,78 @@ async fn forward_request(
         .parse()
         .map_err(|_| ProxyError::InvalidUpstream(upstream_base.to_string()))?;
 
-    let scheme = upstream_uri.scheme_str().unwrap_or("http");
-    if scheme != "http" {
-        return Err(ProxyError::HttpsRootStoreMissing);
-    }
-
+    let scheme = upstream_uri.scheme_str().unwrap_or("https");
     let authority = upstream_uri
         .authority()
         .ok_or_else(|| ProxyError::InvalidUpstream(upstream_base.to_string()))?;
     let host = authority.host();
-    let port = authority.port_u16().unwrap_or(80);
-    let upstream_addr = format!("{host}:{port}");
+    let port = authority
+        .port_u16()
+        .unwrap_or_else(|| if scheme == "https" { 443 } else { 80 });
 
-    let is_json = parts
-        .headers
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_ascii_lowercase().contains("application/json"))
-        .unwrap_or(false);
-
+    let req_id = state.next_req_id();
     let mut body_bytes = collect_body(incoming_body).await?;
     let mut modified = false;
 
-    if is_json && !body_bytes.is_empty() {
-        if let Ok(mut json) = serde_json::from_slice::<Value>(&body_bytes) {
-            let report = {
-                let mut vault = state.vault.lock().expect("vault mutex poisoned");
-                scrub_json_payload(&mut json, &state.detector, &mut vault)
-            };
-            if !report.is_empty() {
-                if let Ok(serialized) = serde_json::to_vec(&json) {
-                    body_bytes = serialized;
-                    modified = true;
-                }
-            }
+    // Fail closed on any non-empty body we cannot inspect.
+    if !body_bytes.is_empty() {
+        if let Some(enc) = parts.headers.get(CONTENT_ENCODING) {
+            let val = enc.to_str().unwrap_or("<binary>").to_string();
+            return Err(ProxyError::CompressedRequestBlocked(val));
+        }
+
+        let content_type = parts
+            .headers
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if !content_type.to_ascii_lowercase().contains("application/json") {
+            return Err(ProxyError::NonJsonRequestBlocked(
+                if content_type.is_empty() {
+                    "<missing>".to_string()
+                } else {
+                    content_type.to_string()
+                },
+            ));
+        }
+
+        let mut json: Value = serde_json::from_slice(&body_bytes)
+            .map_err(|_| ProxyError::InvalidJsonRequestBlocked)?;
+
+        let report = {
+            let mut vault = state.vault.lock().expect("vault mutex poisoned");
+            scrub_json_payload(&mut json, &state.detector, &mut vault)
+        };
+        if !report.is_empty() {
+            body_bytes =
+                serde_json::to_vec(&json).map_err(|_| ProxyError::InvalidJsonRequestBlocked)?;
+            modified = true;
         }
     }
 
     // Build outbound request with sanitized headers.
-    let mut out_req_builder = Request::builder()
-        .method(parts.method)
-        .uri(forwarded_path);
+    let mut out_req_builder = Request::builder().method(parts.method).uri(forwarded_path);
 
     for (name, value) in &parts.headers {
         if name == ACCEPT_ENCODING || name == HOST || name == CONNECTION {
             continue;
         }
         if modified && name == CONTENT_LENGTH {
-            // Drop stale Content-Length on modified payloads.
             continue;
         }
         out_req_builder = out_req_builder.header(name, value);
     }
 
-    out_req_builder = out_req_builder.header(HOST, HeaderValue::from_str(authority.as_str()).map_err(|_| ProxyError::InvalidUpstream(upstream_base.to_string()))?);
+    let host_header = HeaderValue::from_str(authority.as_str())
+        .map_err(|_| ProxyError::InvalidUpstream(upstream_base.to_string()))?;
+    out_req_builder = out_req_builder.header(HOST, host_header);
     if modified {
         out_req_builder = out_req_builder.header(CONTENT_LENGTH, body_bytes.len().to_string());
     }
 
-    let out_req = out_req_builder.body(FullBytesBody::from_vec(body_bytes))?;
-
-    let tcp = TcpStream::connect(&upstream_addr).await?;
-    let io = TokioIo::new(tcp);
-    let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await?;
-    tokio::spawn(async move {
-        let _ = conn.await;
-    });
-
-    let upstream_resp = sender.send_request(out_req).await?;
-    let (resp_parts, resp_body) = upstream_resp.into_parts();
-    let mut resp_bytes = collect_body(resp_body).await?;
+    let out_req = out_req_builder.body(ProxyBody::from_vec(body_bytes))?;
+    let upstream_resp = send_upstream(&state, scheme, host, port, out_req).await?;
+    let (resp_parts, mut resp_body) = upstream_resp.into_parts();
 
     let is_sse = resp_parts
         .headers
@@ -277,27 +371,77 @@ async fn forward_request(
         .map(|s| s.to_ascii_lowercase().contains("text/event-stream"))
         .unwrap_or(false);
 
-    if is_sse && !resp_bytes.is_empty() {
-        let mut rehydrator = StreamRehydrator::new("req");
-        let vault = state.vault.lock().expect("vault mutex poisoned");
-        let mut rehydrated = rehydrator.push_chunk(&resp_bytes, &vault);
-        rehydrated.extend_from_slice(&rehydrator.finish(&vault));
-        resp_bytes = rehydrated;
-    }
+    let is_json_resp = resp_parts
+        .headers
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.to_ascii_lowercase().contains("application/json"))
+        .unwrap_or(false);
 
     let mut resp_builder = Response::builder().status(resp_parts.status);
     for (name, value) in &resp_parts.headers {
         if name == CONNECTION {
             continue;
         }
-        if is_sse && name == CONTENT_LENGTH {
+        if (is_sse || is_json_resp) && name == CONTENT_LENGTH {
+            // Rehydrated response length differs from upstream; omit stale header.
             continue;
         }
         resp_builder = resp_builder.header(name, value);
     }
-    if is_sse {
-        resp_builder = resp_builder.header(CONTENT_LENGTH, resp_bytes.len().to_string());
-    }
 
-    Ok(resp_builder.body(FullBytesBody::from_vec(resp_bytes))?)
+    if is_sse {
+        // Live streaming: rehydrate each incoming chunk immediately without buffering the whole reply.
+        let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(32);
+        let vault_arc = Arc::clone(&state.vault);
+
+        tokio::spawn(async move {
+            let mut rehydrator = StreamRehydrator::new(req_id);
+            while let Some(frame_res) =
+                std::future::poll_fn(|cx| Pin::new(&mut resp_body).poll_frame(cx)).await
+            {
+                let Ok(frame) = frame_res else {
+                    break;
+                };
+                if let Ok(data) = frame.into_data() {
+                    let out = {
+                        let vault = vault_arc.lock().expect("vault mutex poisoned");
+                        rehydrator.push_chunk(&data, &vault)
+                    };
+                    if !out.is_empty() && tx.send(Ok(Frame::data(Bytes::from(out)))).await.is_err()
+                    {
+                        return;
+                    }
+                }
+            }
+            let tail = {
+                let vault = vault_arc.lock().expect("vault mutex poisoned");
+                rehydrator.finish(&vault)
+            };
+            if !tail.is_empty() {
+                let _ = tx.send(Ok(Frame::data(Bytes::from(tail)))).await;
+            }
+        });
+
+        Ok(resp_builder.body(ProxyBody::stream(rx))?)
+    } else {
+        let mut resp_bytes = collect_body(resp_body).await?;
+
+        if is_json_resp && !resp_bytes.is_empty() {
+            if let Ok(mut json) = serde_json::from_slice::<Value>(&resp_bytes) {
+                {
+                    let vault = state.vault.lock().expect("vault mutex poisoned");
+                    crate::tool_calls::rehydrate_json_strings(&mut json, &vault);
+                }
+                if let Ok(serialized) = serde_json::to_vec(&json) {
+                    resp_bytes = serialized;
+                }
+            }
+        }
+        if is_json_resp {
+            resp_builder = resp_builder.header(CONTENT_LENGTH, resp_bytes.len().to_string());
+        }
+
+        Ok(resp_builder.body(ProxyBody::from_vec(resp_bytes))?)
+    }
 }

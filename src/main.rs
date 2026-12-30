@@ -1,14 +1,19 @@
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::process::ExitCode;
 
-use blindfold::config::{Config, DEFAULT_ANTHROPIC_UPSTREAM, DEFAULT_BIND_ADDR, DEFAULT_OPENAI_UPSTREAM};
+use blindfold::config::{
+    Config, DEFAULT_ANTHROPIC_UPSTREAM, DEFAULT_BIND_ADDR, DEFAULT_OPENAI_UPSTREAM,
+};
+use blindfold::proxy::start_proxy;
+use blindfold::selftest::run_proxy_self_test;
+use blindfold::wrapper::{run_agent, AgentKind};
 use clap::{Parser, Subcommand};
 
 #[derive(Debug, Parser)]
 #[command(
     name = "blindfold",
     version,
-    about = "Zero-dependency local PHI/PII/secret scrubber proxy for AI coding agents"
+    about = "Local proxy that keeps secrets and personal data out of AI coding agent traffic"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -17,7 +22,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Run the standalone local scrubber proxy
+    /// Run the standalone local proxy
     Proxy {
         #[arg(long, default_value = DEFAULT_BIND_ADDR)]
         bind: SocketAddr,
@@ -25,22 +30,27 @@ enum Commands {
         anthropic_upstream: String,
         #[arg(long, default_value = DEFAULT_OPENAI_UPSTREAM)]
         openai_upstream: String,
-        #[arg(long)]
-        audit_log: Option<PathBuf>,
     },
-    /// Launch Claude Code routed through an ephemeral local proxy (Checkpoint 6)
+    /// Launch Claude Code routed through an ephemeral local proxy
     Claude {
+        #[arg(long, default_value = DEFAULT_ANTHROPIC_UPSTREAM)]
+        anthropic_upstream: String,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Launch Codex CLI routed through an ephemeral local proxy (Checkpoint 6)
+    /// Launch Codex CLI routed through an ephemeral local proxy
     Codex {
+        #[arg(long, default_value = DEFAULT_OPENAI_UPSTREAM)]
+        openai_upstream: String,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Plant fake secrets/PII, run them through the scrubber, and report what gets caught
+    Test,
 }
 
-fn main() {
+#[tokio::main]
+async fn main() -> ExitCode {
     let cli = Cli::parse();
 
     match cli.command {
@@ -48,28 +58,79 @@ fn main() {
             bind,
             anthropic_upstream,
             openai_upstream,
-            audit_log,
         } => {
             let cfg = Config {
                 bind_addr: bind,
                 anthropic_upstream,
                 openai_upstream,
-                audit_log,
             };
+            match start_proxy(cfg).await {
+                Ok((addr, handle)) => {
+                    println!("blindfold v{} listening on http://{addr}", blindfold::VERSION);
+                    let _ = tokio::signal::ctrl_c().await;
+                    handle.abort();
+                    let _ = handle.await;
+                    ExitCode::SUCCESS
+                }
+                Err(err) => {
+                    eprintln!("blindfold error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Commands::Claude {
+            anthropic_upstream,
+            args,
+        } => {
+            let cfg = Config {
+                anthropic_upstream,
+                ..Config::default()
+            };
+            match run_agent(AgentKind::Claude, cfg, &args).await {
+                Ok(code) => code,
+                Err(err) => {
+                    eprintln!("blindfold claude error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Commands::Codex {
+            openai_upstream,
+            args,
+        } => {
+            let cfg = Config {
+                openai_upstream,
+                ..Config::default()
+            };
+            match run_agent(AgentKind::Codex, cfg, &args).await {
+                Ok(code) => code,
+                Err(err) => {
+                    eprintln!("blindfold codex error: {err}");
+                    ExitCode::FAILURE
+                }
+            }
+        }
+        Commands::Test => {
+            let results = run_proxy_self_test().await;
+            let mut unexpected_fail = false;
             println!(
-                "blindfold v{} proxy scaffold (bind: {}, anthropic: {}, openai: {})",
-                blindfold::VERSION,
-                cfg.bind_addr,
-                cfg.anthropic_upstream,
-                cfg.openai_upstream
+                "blindfold v{} proxy self-test (synthetic probes over loopback HTTP)\n",
+                blindfold::VERSION
             );
-            println!("Note: proxy server will be wired in Checkpoint 3.");
-        }
-        Commands::Claude { args } => {
-            println!("blindfold claude launcher (args: {:?}) — coming in Checkpoint 6.", args);
-        }
-        Commands::Codex { args } => {
-            println!("blindfold codex launcher (args: {:?}) — coming in Checkpoint 6.", args);
+            for r in &results {
+                if !r.passed && (r.expected_caught || r.detail == "MANGLED") {
+                    unexpected_fail = true;
+                }
+                println!("  [{}] {}", r.detail, r.label);
+            }
+            println!(
+                "\nNOTED items are known limits (free-text names and addresses are not detected)."
+            );
+            if unexpected_fail {
+                ExitCode::FAILURE
+            } else {
+                ExitCode::SUCCESS
+            }
         }
     }
 }

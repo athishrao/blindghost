@@ -16,8 +16,76 @@ fn always_valid(_: &str) -> bool {
     true
 }
 
-/// Builds the default ordered rule set covering secrets/API keys, HIPAA/PHI
-/// identifiers, and common PII.
+/// Filters out common source-code assignments and trivial placeholders so normal
+/// code like `API_KEY = os.environ["API_KEY"]` is not mangled.
+fn is_likely_secret_assignment(matched: &str) -> bool {
+    let sep_idx = matched
+        .find('=')
+        .or_else(|| matched.find(':'));
+    let Some(idx) = sep_idx else {
+        return false;
+    };
+
+    let raw_rhs = matched[idx + 1..].trim();
+    let is_quoted = (raw_rhs.starts_with('"') && raw_rhs.ends_with('"') && raw_rhs.len() >= 2)
+        || (raw_rhs.starts_with('\'') && raw_rhs.ends_with('\'') && raw_rhs.len() >= 2);
+    let rhs = if is_quoted {
+        &raw_rhs[1..raw_rhs.len() - 1]
+    } else {
+        raw_rhs
+    }
+    .trim();
+
+    if rhs.len() < 4 {
+        return false;
+    }
+
+    let lower = rhs.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "true" | "false" | "null" | "none" | "undefined" | "changeme" | "todo" | "example"
+    ) {
+        return false;
+    }
+
+    // Environment / config lookups in code should stay untouched.
+    if !is_quoted {
+        const CODE_PREFIXES: &[&str] = &[
+            "os.environ",
+            "os.getenv",
+            "process.env",
+            "std::env",
+            "env::var",
+            "env[",
+            "env.",
+            "system.getenv",
+            "getenv(",
+            "config.",
+            "config[",
+            "settings.",
+            "self.",
+            "this.",
+            "params.",
+            "req.",
+            "ctx.",
+            "${",
+            "{{",
+            "<",
+        ];
+        if CODE_PREFIXES.iter().any(|p| lower.starts_with(p)) {
+            return false;
+        }
+        // Unquoted identifier-only expressions with call/index syntax are code, not secrets.
+        if (rhs.contains('(') && rhs.contains(')')) || (rhs.contains('[') && rhs.contains(']')) {
+            return false;
+        }
+    }
+
+    true
+}
+
+/// Builds the default ordered rule set covering secrets/API keys, `.env` and
+/// config assignments, database connection strings, provider tokens, and PII.
 pub fn default_rules() -> Vec<PatternRule> {
     let specs: &[(&str, &str, &str, Option<ValidatorFn>)] = &[
         // --- High-confidence secrets & credentials ---
@@ -25,6 +93,13 @@ pub fn default_rules() -> Vec<PatternRule> {
             "SECRET_PRIVATE_KEY",
             "secret",
             r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----",
+            None,
+        ),
+        // Supports both `scheme://user:pass@host` and empty-user `redis://:pass@host`.
+        (
+            "SECRET_CONNECTION_STRING",
+            "secret",
+            r#"(?i)\b(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis(?:s)?|amqp(?:s)?)://[^\s:'"@]*:[^\s'"@]+@[^\s'"/]+(?:/[^\s'"]*)?"#,
             None,
         ),
         (
@@ -40,6 +115,24 @@ pub fn default_rules() -> Vec<PatternRule> {
             None,
         ),
         (
+            "SECRET_STRIPE_KEY",
+            "secret",
+            r"\b(?:sk_live|rk_live|whsec)_[A-Za-z0-9]{16,}\b",
+            None,
+        ),
+        (
+            "SECRET_SLACK_TOKEN",
+            "secret",
+            r"\bxox[baprs]-[A-Za-z0-9-]{16,}\b",
+            None,
+        ),
+        (
+            "SECRET_GOOGLE_API_KEY",
+            "secret",
+            r"\bAIza[0-9A-Za-z_-]{35}\b",
+            None,
+        ),
+        (
             "SECRET_AWS_ACCESS_KEY",
             "secret",
             r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
@@ -52,12 +145,29 @@ pub fn default_rules() -> Vec<PatternRule> {
             None,
         ),
         (
+            "SECRET_JWT",
+            "secret",
+            r"\beyJ[A-Za-z0-9_-]{8,}\.eyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b",
+            None,
+        ),
+        (
             "SECRET_BEARER_TOKEN",
             "secret",
             r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]{20,}",
             None,
         ),
-        // --- PHI / Healthcare & Government IDs ---
+        // `.env`, YAML, and JSON key/value assignments:
+        // - case-insensitive (`DB_PASSWORD=`, `db_password=`, `password:`, `"password": "..."`)
+        // - quoted values allow spaces and `#`
+        // - unquoted values allow `#` and stop at whitespace/delimiters
+        // - validator rejects code expressions like `API_KEY = os.environ["API_KEY"]`
+        (
+            "SECRET_ENV_ASSIGNMENT",
+            "secret",
+            r#"(?im)["']?\b[A-Za-z0-9_]*(?:PASSWORD|PASSWD|SECRET_KEY|SECRET|API_KEY|ACCESS_KEY|AUTH_TOKEN|ACCESS_TOKEN|REFRESH_TOKEN|GITHUB_TOKEN|PRIVATE_KEY|SIGNING_KEY|DATABASE_URL|REDIS_URL|MONGO_URI|CLIENT_SECRET|TOKEN)\b["']?\s*[:=]\s*(?:"[^"\r\n]{4,}"|'[^'\r\n]{4,}'|[^\s'",;}\r\n]{4,})"#,
+            Some(is_likely_secret_assignment),
+        ),
+        // --- Identifiers & Government / Health IDs ---
         (
             "PHI_SSN",
             "phi",

@@ -2,11 +2,13 @@ pub mod config;
 pub mod detect;
 pub mod proxy;
 pub mod scrub;
+pub mod selftest;
 pub mod sse;
 pub mod tool_calls;
 pub mod vault;
+pub mod wrapper;
 
-/// Library version reported by CLI and audit receipts.
+/// Library version reported by CLI.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(test)]

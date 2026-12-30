@@ -13,6 +13,8 @@ use serde_json::Value;
 use crate::vault::Vault;
 
 /// Recursively walks a JSON value and replaces surrogates inside string values only.
+/// When an object contains a JSON-encoded `"arguments"` string (OpenAI / Codex
+/// Responses API), rehydrates that inner JSON with proper escaping too.
 pub fn rehydrate_json_strings(value: &mut Value, vault: &Vault) {
     match value {
         Value::String(s) => {
@@ -27,7 +29,16 @@ pub fn rehydrate_json_strings(value: &mut Value, vault: &Vault) {
             }
         }
         Value::Object(map) => {
-            for (_key, val) in map.iter_mut() {
+            for (key, val) in map.iter_mut() {
+                if key == "arguments" {
+                    if let Value::String(raw_args) = val {
+                        let restored = rehydrate_tool_json(raw_args, vault);
+                        if restored != *raw_args {
+                            *raw_args = restored;
+                        }
+                        continue;
+                    }
+                }
                 rehydrate_json_strings(val, vault);
             }
         }

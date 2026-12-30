@@ -223,8 +223,18 @@ impl StreamRehydrator {
             return raw_event.to_string();
         };
 
-        // Dispatch Anthropic events by `type`.
+        // Dispatch Anthropic & Codex Responses API events by `type`.
         if let Some(event_type) = json.get("type").and_then(Value::as_str).map(str::to_string) {
+            if event_type.starts_with("response.") {
+                return self.process_responses_api_event(
+                    &event_type,
+                    &mut json,
+                    &prefix_lines,
+                    line_sep,
+                    delim,
+                    vault,
+                );
+            }
             return self.process_anthropic_event(&event_type, &mut json, &prefix_lines, line_sep, delim, vault);
         }
 
@@ -234,6 +244,123 @@ impl StreamRehydrator {
         }
 
         raw_event.to_string()
+    }
+
+    fn process_responses_api_event(
+        &mut self,
+        event_type: &str,
+        json: &mut Value,
+        prefix_lines: &[&str],
+        line_sep: &str,
+        delim: &str,
+        vault: &Vault,
+    ) -> String {
+        let output_index = json
+            .get("output_index")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+
+        match event_type {
+            "response.output_text.delta" => {
+                if let Some(delta) = json.get("delta").and_then(Value::as_str) {
+                    let key = (self.request_id.clone(), output_index);
+                    let emitted = self
+                        .text_states
+                        .entry(key)
+                        .or_default()
+                        .push(delta, vault);
+                    json["delta"] = Value::String(emitted);
+                }
+                let serialized = serde_json::to_string(json).unwrap_or_default();
+                format_sse_event(prefix_lines, &serialized, line_sep, delim)
+            }
+            "response.output_text.done" => {
+                let key = (self.request_id.clone(), output_index);
+                let mut out = String::new();
+                if let Some(state) = self.text_states.get_mut(&key) {
+                    let flushed = state.flush();
+                    if !flushed.is_empty() {
+                        let delta_event = json!({
+                            "type": "response.output_text.delta",
+                            "output_index": output_index,
+                            "delta": flushed
+                        });
+                        let delta_json = serde_json::to_string(&delta_event).unwrap();
+                        out.push_str(&format_sse_event(
+                            &["event: response.output_text.delta"],
+                            &delta_json,
+                            line_sep,
+                            delim,
+                        ));
+                    }
+                }
+                if let Some(text) = json.get("text").and_then(Value::as_str) {
+                    json["text"] = Value::String(vault.replace_surrogates(text));
+                }
+                let serialized = serde_json::to_string(json).unwrap_or_default();
+                out.push_str(&format_sse_event(prefix_lines, &serialized, line_sep, delim));
+                out
+            }
+            "response.output_item.done" => {
+                // Rehydrate complete tool call / message item including nested JSON `arguments`.
+                crate::tool_calls::rehydrate_json_strings(json, vault);
+                let serialized = serde_json::to_string(json).unwrap_or_default();
+                format_sse_event(prefix_lines, &serialized, line_sep, delim)
+            }
+            "response.function_call_arguments.delta" => {
+                if let Some(delta) = json.get("delta").and_then(Value::as_str) {
+                    self.tool_buffers
+                        .push_fragment(&self.request_id, output_index, delta);
+                }
+                // Option A: suppress fragment until `response.function_call_arguments.done`.
+                String::new()
+            }
+            "response.function_call_arguments.done" => {
+                // Drain any buffered fragments for this output index.
+                let buffered = self.tool_buffers.finish_and_rehydrate(
+                    &self.request_id,
+                    output_index,
+                    vault,
+                );
+                let restored = if let Some(args) = json.get("arguments").and_then(Value::as_str) {
+                    crate::tool_calls::rehydrate_tool_json(args, vault)
+                } else {
+                    buffered.unwrap_or_default()
+                };
+
+                let mut out = String::new();
+                if !restored.is_empty() {
+                    let synth = json!({
+                        "type": "response.function_call_arguments.delta",
+                        "output_index": output_index,
+                        "delta": restored
+                    });
+                    let synth_json = serde_json::to_string(&synth).unwrap();
+                    out.push_str(&format_sse_event(
+                        &["event: response.function_call_arguments.delta"],
+                        &synth_json,
+                        line_sep,
+                        delim,
+                    ));
+                    json["arguments"] = Value::String(restored);
+                }
+
+                let serialized = serde_json::to_string(json).unwrap_or_default();
+                out.push_str(&format_sse_event(prefix_lines, &serialized, line_sep, delim));
+                out
+            }
+            "response.completed" | "response.done" => {
+                let mut out = self.flush_all_pending(vault);
+                crate::tool_calls::rehydrate_json_strings(json, vault);
+                let serialized = serde_json::to_string(json).unwrap_or_default();
+                out.push_str(&format_sse_event(prefix_lines, &serialized, line_sep, delim));
+                out
+            }
+            _ => {
+                let serialized = serde_json::to_string(json).unwrap_or_default();
+                format_sse_event(prefix_lines, &serialized, line_sep, delim)
+            }
+        }
     }
 
     fn process_anthropic_event(

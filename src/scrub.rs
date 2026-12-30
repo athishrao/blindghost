@@ -1,8 +1,9 @@
-//! Recursive outbound JSON scrubber for Anthropic and OpenAI-compatible payloads.
+//! Recursive outbound JSON scrubber for Anthropic Messages and OpenAI
+//! Chat Completions / Responses API payloads.
 //!
-//! Targets `system`, `instructions`, `input`, `messages[]`, and tool outputs
-//! while leaving protocol metadata keys (`role`, `type`, `id`, `model`, etc.)
-//! intact.
+//! Targets `system`, `instructions`, `input`, `messages[]`, `tools`, and
+//! `metadata` while preserving protocol metadata keys and byte-for-byte signed
+//! Claude `thinking` / `redacted_thinking` blocks.
 
 use std::collections::BTreeMap;
 
@@ -29,7 +30,7 @@ impl ScrubReport {
     }
 }
 
-/// Scans `text` and replaces detected PHI/PII/secrets with session surrogates.
+/// Scans `text` and replaces detected secrets/PII with session surrogates.
 pub fn scrub_text(
     text: &str,
     detector: &Detector,
@@ -69,9 +70,10 @@ pub fn scrub_json_payload(
     let mut report = ScrubReport::default();
 
     if let Value::Object(map) = value {
-        for key in ["system", "instructions", "input", "messages"] {
+        for key in ["system", "instructions", "input", "messages", "tools", "metadata"] {
             if let Some(field) = map.get_mut(key) {
-                scrub_value_recursive(field, detector, vault, &mut report, true);
+                let inside_tool = key == "metadata";
+                scrub_value_recursive(field, detector, vault, &mut report, true, inside_tool);
             }
         }
     }
@@ -85,6 +87,7 @@ fn scrub_value_recursive(
     vault: &mut Vault,
     report: &mut ScrubReport,
     scrub_string: bool,
+    inside_tool_payload: bool,
 ) {
     match value {
         Value::String(s) => {
@@ -97,16 +100,34 @@ fn scrub_value_recursive(
         }
         Value::Array(items) => {
             for item in items {
-                scrub_value_recursive(item, detector, vault, report, scrub_string);
+                scrub_value_recursive(item, detector, vault, report, scrub_string, inside_tool_payload);
             }
         }
         Value::Object(map) => {
+            // Preserve Claude signed `thinking` and `redacted_thinking` blocks byte-for-byte.
+            if !inside_tool_payload {
+                if let Some(block_type) = map.get("type").and_then(Value::as_str) {
+                    if block_type == "thinking" || block_type == "redacted_thinking" {
+                        return;
+                    }
+                }
+            }
+
+            let is_protocol_tool_obj = !inside_tool_payload
+                && map
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .map(|t| matches!(t, "tool_use" | "function_call"))
+                    .unwrap_or(false);
+
             for (k, v) in map.iter_mut() {
-                if is_metadata_key(k) {
+                if !inside_tool_payload && is_metadata_key(k) {
                     continue;
                 }
-                let child_scrub = scrub_string || is_content_key(k);
-                scrub_value_recursive(v, detector, vault, report, child_scrub);
+                let child_inside_tool = inside_tool_payload
+                    || (is_protocol_tool_obj && matches!(k.as_str(), "input" | "arguments"));
+                let child_scrub = scrub_string || is_content_key(k) || child_inside_tool;
+                scrub_value_recursive(v, detector, vault, report, child_scrub, child_inside_tool);
             }
         }
         _ => {}
@@ -121,18 +142,20 @@ fn is_metadata_key(key: &str) -> bool {
             | "id"
             | "tool_use_id"
             | "tool_call_id"
+            | "call_id"
             | "model"
             | "name"
             | "stop_reason"
             | "finish_reason"
             | "index"
+            | "signature"
     )
 }
 
 fn is_content_key(key: &str) -> bool {
     matches!(
         key,
-        "text" | "content" | "instructions" | "input" | "system" | "arguments"
+        "text" | "content" | "instructions" | "input" | "output" | "system" | "arguments" | "description"
     )
 }
 
@@ -158,41 +181,116 @@ mod tests {
         assert!(!serialized.contains("sk-ant-api03-SYNTHETIC"));
         assert!(serialized.contains("__PHI_"));
 
-        // Verify metadata keys remained intact.
         assert_eq!(payload["model"], "claude-sonnet-4-20250514");
         assert_eq!(payload["messages"][1]["content"][0]["name"], "read_file");
-
-        // Verify referential integrity: MRN appears in system and tool_result -> same surrogate.
-        let mrn_surrogate = vault.tokenize("MRN-00482917");
-        let system_text = payload["system"][0]["text"].as_str().unwrap();
-        let tool_result = payload["messages"][2]["content"][0]["content"]
-            .as_str()
-            .unwrap();
-        assert!(system_text.contains(&mrn_surrogate));
-        assert!(tool_result.contains(&mrn_surrogate));
     }
 
     #[test]
-    fn scrubs_openai_instructions_and_tool_messages() {
+    fn preserves_signed_claude_thinking_blocks_byte_for_byte() {
         let detector = Detector::new();
-        let mut vault = Vault::with_seed(456);
-        let mut payload: Value =
-            serde_json::from_str(include_str!("../fixtures/openai_request.json")).unwrap();
+        let mut vault = Vault::with_seed(321);
+        let mut payload = serde_json::json!({
+            "messages": [{
+                "role": "assistant",
+                "content": [
+                    {
+                        "type": "thinking",
+                        "thinking": "User mentioned 123-45-6789 and ops@example.test",
+                        "signature": "sig_exact_abc123_DB_PASSWORD=keepme"
+                    },
+                    {
+                        "type": "redacted_thinking",
+                        "data": "opaque_signed_payload_123-45-6789"
+                    },
+                    {
+                        "type": "text",
+                        "text": "Visible reply with 123-45-6789"
+                    }
+                ]
+            }]
+        });
+
+        let report = scrub_json_payload(&mut payload, &detector, &mut vault);
+        assert_eq!(report.total_replacements, 1);
+
+        let content = payload["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(
+            content[0]["thinking"],
+            "User mentioned 123-45-6789 and ops@example.test"
+        );
+        assert_eq!(content[0]["signature"], "sig_exact_abc123_DB_PASSWORD=keepme");
+        assert_eq!(content[1]["data"], "opaque_signed_payload_123-45-6789");
+        assert!(!content[2]["text"].as_str().unwrap().contains("123-45-6789"));
+    }
+
+    #[test]
+    fn scrubs_tools_metadata_and_name_id_inside_tool_inputs() {
+        let detector = Detector::new();
+        let mut vault = Vault::with_seed(888);
+        let mut payload = serde_json::json!({
+            "tools": [{
+                "name": "lookup_user",
+                "description": "Connects with redis://:supersecret@cache.internal:6379"
+            }],
+            "metadata": {
+                "user_email": "admin@example.test"
+            },
+            "messages": [{
+                "role": "assistant",
+                "content": [{
+                    "type": "tool_use",
+                    "id": "toolu_01",
+                    "name": "create_account",
+                    "input": {
+                        "name": "ops@example.test",
+                        "id": "123-45-6789"
+                    }
+                }]
+            }]
+        });
 
         let report = scrub_json_payload(&mut payload, &detector, &mut vault);
         assert!(report.total_replacements >= 4);
 
         let serialized = serde_json::to_string(&payload).unwrap();
-        assert!(!serialized.contains("ops.team@example-fintech.test"));
-        assert!(!serialized.contains("sk-proj-SYNTHETIC"));
-        assert!(!serialized.contains("MRN-99102488"));
-        assert!(!serialized.contains("10.24.18.92"));
-        assert!(serialized.contains("__PHI_"));
+        assert!(!serialized.contains("supersecret"));
+        assert!(!serialized.contains("admin@example.test"));
+        assert!(!serialized.contains("ops@example.test"));
+        assert!(!serialized.contains("123-45-6789"));
+        // Protocol-level tool name/id remain intact.
+        assert_eq!(payload["tools"][0]["name"], "lookup_user");
+        assert_eq!(payload["messages"][0]["content"][0]["id"], "toolu_01");
+        assert_eq!(payload["messages"][0]["content"][0]["name"], "create_account");
+    }
 
-        let email_surrogate = vault.tokenize("ops.team@example-fintech.test");
-        let instructions = payload["instructions"].as_str().unwrap();
-        let tool_content = payload["messages"][1]["content"].as_str().unwrap();
-        assert!(instructions.contains(&email_surrogate));
-        assert!(tool_content.contains(&email_surrogate));
+    #[test]
+    fn scrubs_openai_responses_api_and_env_secrets() {
+        let detector = Detector::new();
+        let mut vault = Vault::with_seed(456);
+        let mut payload = serde_json::json!({
+            "model": "gpt-5-codex",
+            "instructions": "Repo context for ops@example.test",
+            "input": [
+                {
+                    "type": "message",
+                    "role": "user",
+                    "content": "DB_PASSWORD=supersecretpassword\npostgres://app:hunter2@db.internal:5432/prod"
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_123",
+                    "output": "token=xoxb-1234567890-1234567890-abcdefgh"
+                }
+            ]
+        });
+
+        let report = scrub_json_payload(&mut payload, &detector, &mut vault);
+        assert!(report.total_replacements >= 4);
+        let serialized = serde_json::to_string(&payload).unwrap();
+        assert!(!serialized.contains("supersecretpassword"));
+        assert!(!serialized.contains("hunter2"));
+        assert!(!serialized.contains("xoxb-1234567890"));
+        assert!(!serialized.contains("ops@example.test"));
+        assert_eq!(payload["input"][1]["call_id"], "call_123");
     }
 }

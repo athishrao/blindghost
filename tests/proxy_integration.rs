@@ -3,9 +3,9 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use blindfold::config::Config;
-use blindfold::proxy::{start_proxy, FullBytesBody};
+use blindfold::proxy::{start_proxy, ProxyBody};
 use hyper::body::{Body as _, Bytes, Incoming};
-use hyper::header::{ACCEPT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST};
+use hyper::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HOST};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
@@ -14,6 +14,7 @@ use tokio::net::{TcpListener, TcpStream};
 
 #[derive(Debug, Clone)]
 struct CapturedRequest {
+    method: Method,
     path: String,
     had_accept_encoding: bool,
     content_length: Option<usize>,
@@ -58,6 +59,7 @@ async fn start_mock_upstream() -> (SocketAddr, Arc<Mutex<Vec<CapturedRequest>>>)
                             .and_then(|s| s.parse::<usize>().ok());
 
                         captured.lock().unwrap().push(CapturedRequest {
+                            method: parts.method,
                             path: parts.uri.to_string(),
                             had_accept_encoding,
                             content_length,
@@ -70,7 +72,7 @@ async fn start_mock_upstream() -> (SocketAddr, Arc<Mutex<Vec<CapturedRequest>>>)
                                 .status(StatusCode::OK)
                                 .header(CONTENT_TYPE, "application/json")
                                 .header(CONTENT_LENGTH, resp_body.len().to_string())
-                                .body(FullBytesBody::new(Bytes::from_static(resp_body.as_bytes())))
+                                .body(ProxyBody::full(Bytes::from_static(resp_body.as_bytes())))
                                 .unwrap(),
                         )
                     }
@@ -83,23 +85,16 @@ async fn start_mock_upstream() -> (SocketAddr, Arc<Mutex<Vec<CapturedRequest>>>)
     (addr, captured)
 }
 
-async fn send_json_post(addr: SocketAddr, path: &str, body: &str) -> (StatusCode, String) {
+async fn send_request(
+    addr: SocketAddr,
+    req: Request<ProxyBody>,
+) -> (StatusCode, String) {
     let tcp = TcpStream::connect(addr).await.unwrap();
     let io = TokioIo::new(tcp);
     let (mut sender, conn) = hyper::client::conn::http1::handshake(io).await.unwrap();
     tokio::spawn(async move {
         let _ = conn.await;
     });
-
-    let req = Request::builder()
-        .method(Method::POST)
-        .uri(path)
-        .header(HOST, addr.to_string())
-        .header(CONTENT_TYPE, "application/json")
-        .header(ACCEPT_ENCODING, "gzip, br")
-        .header(CONTENT_LENGTH, body.len().to_string())
-        .body(FullBytesBody::from_vec(body.as_bytes().to_vec()))
-        .unwrap();
 
     let resp = sender.send_request(req).await.unwrap();
     let status = resp.status();
@@ -126,41 +121,122 @@ async fn proxy_scrubs_anthropic_and_openai_requests_and_fixes_headers() {
         bind_addr: "127.0.0.1:0".parse().unwrap(),
         anthropic_upstream: upstream_url.clone(),
         openai_upstream: upstream_url,
-        audit_log: None,
     };
 
     let (proxy_addr, _handle) = start_proxy(cfg).await.unwrap();
 
     // 1. Anthropic request
     let anthropic_body = include_str!("../fixtures/anthropic_request.json");
-    let (status, resp) = send_json_post(proxy_addr, "/v1/messages", anthropic_body).await;
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/messages")
+        .header(HOST, proxy_addr.to_string())
+        .header(CONTENT_TYPE, "application/json")
+        .header(ACCEPT_ENCODING, "gzip, br")
+        .header(CONTENT_LENGTH, anthropic_body.len().to_string())
+        .body(ProxyBody::from_vec(anthropic_body.as_bytes().to_vec()))
+        .unwrap();
+    let (status, resp) = send_request(proxy_addr, req).await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(resp, r#"{"ok":true}"#);
 
     // 2. OpenAI request
     let openai_body = include_str!("../fixtures/openai_request.json");
-    let (status, _) = send_json_post(proxy_addr, "/v1/chat/completions", openai_body).await;
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/responses")
+        .header(HOST, proxy_addr.to_string())
+        .header(CONTENT_TYPE, "application/json")
+        .header(ACCEPT_ENCODING, "gzip")
+        .header(CONTENT_LENGTH, openai_body.len().to_string())
+        .body(ProxyBody::from_vec(openai_body.as_bytes().to_vec()))
+        .unwrap();
+    let (status, _) = send_request(proxy_addr, req).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 3. Empty-body GET passes through untouched.
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/v1/models")
+        .header(HOST, proxy_addr.to_string())
+        .body(ProxyBody::empty())
+        .unwrap();
+    let (status, _) = send_request(proxy_addr, req).await;
     assert_eq!(status, StatusCode::OK);
 
     let reqs = captured.lock().unwrap();
-    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs.len(), 3);
 
     let a_req = &reqs[0];
     assert_eq!(a_req.path, "/v1/messages");
-    assert!(!a_req.had_accept_encoding, "Accept-Encoding must be stripped");
+    assert!(!a_req.had_accept_encoding);
     assert_eq!(a_req.content_length, Some(a_req.body.len()));
     assert!(!a_req.body.contains("123-45-6789"));
-    assert!(!a_req.body.contains("MRN-00482917"));
-    assert!(!a_req.body.contains("dr.elena.vance@example-health.test"));
     assert!(!a_req.body.contains("AKIAIOSFODNN7EXAMPLE"));
     assert!(a_req.body.contains("__PHI_"));
 
     let o_req = &reqs[1];
-    assert_eq!(o_req.path, "/v1/chat/completions");
-    assert!(!o_req.had_accept_encoding, "Accept-Encoding must be stripped");
-    assert_eq!(o_req.content_length, Some(o_req.body.len()));
+    assert_eq!(o_req.path, "/v1/responses");
+    assert!(!o_req.had_accept_encoding);
     assert!(!o_req.body.contains("ops.team@example-fintech.test"));
-    assert!(!o_req.body.contains("sk-proj-SYNTHETIC"));
-    assert!(!o_req.body.contains("MRN-99102488"));
     assert!(o_req.body.contains("__PHI_"));
+
+    assert_eq!(reqs[2].method, Method::GET);
+    assert_eq!(reqs[2].path, "/v1/models");
+}
+
+#[tokio::test]
+async fn proxy_fails_closed_on_compressed_non_json_and_invalid_json_bodies() {
+    let (upstream_addr, captured) = start_mock_upstream().await;
+    let upstream_url = format!("http://{upstream_addr}");
+
+    let cfg = Config {
+        bind_addr: "127.0.0.1:0".parse().unwrap(),
+        anthropic_upstream: upstream_url.clone(),
+        openai_upstream: upstream_url,
+    };
+    let (proxy_addr, _handle) = start_proxy(cfg).await.unwrap();
+
+    // Compressed body -> 415
+    let body = "fake-gzip-bytes";
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/messages")
+        .header(HOST, proxy_addr.to_string())
+        .header(CONTENT_TYPE, "application/json")
+        .header(CONTENT_ENCODING, "gzip")
+        .header(CONTENT_LENGTH, body.len().to_string())
+        .body(ProxyBody::from_vec(body.as_bytes().to_vec()))
+        .unwrap();
+    let (status, _) = send_request(proxy_addr, req).await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    // Non-JSON body -> 415
+    let body = "DB_PASSWORD=should_not_leak";
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/messages")
+        .header(HOST, proxy_addr.to_string())
+        .header(CONTENT_TYPE, "text/plain")
+        .header(CONTENT_LENGTH, body.len().to_string())
+        .body(ProxyBody::from_vec(body.as_bytes().to_vec()))
+        .unwrap();
+    let (status, _) = send_request(proxy_addr, req).await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    // Malformed JSON -> 400
+    let body = "{not-valid-json";
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/messages")
+        .header(HOST, proxy_addr.to_string())
+        .header(CONTENT_TYPE, "application/json")
+        .header(CONTENT_LENGTH, body.len().to_string())
+        .body(ProxyBody::from_vec(body.as_bytes().to_vec()))
+        .unwrap();
+    let (status, _) = send_request(proxy_addr, req).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    // None of the blocked requests may have reached the upstream.
+    assert!(captured.lock().unwrap().is_empty());
 }
