@@ -3,11 +3,13 @@ name = "blindghost"
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-description = "Zero-dependency local PHI/PII/secret scrubber proxy for AI coding agents"
+description = "Single-binary local PHI/PII/secret scrubber proxy for AI coding agents"
 homepage = "https://blindghost.vectorcrux.com"
 
 [features]
-ner = []
+default = ["ner"]
+# Local CPU inference with ONNX Runtime. Disable for a much smaller binary.
+ner = ["dep:ort"]
 
 [dependencies]
 tokio = { version = "1", features = ["full"] }
@@ -22,6 +24,10 @@ regex = "1"
 clap = { version = "4", features = ["derive"] }
 thiserror = "2"
 tracing = "0.1"
+
+# ONNX Runtime has no prebuilt library for Intel Macs.
+[target.'cfg(not(all(target_os = "macos", target_arch = "x86_64")))'.dependencies]
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-native", "api-24"], optional = true }
 
 [[bench]]
 name = "rehydrate_bench"

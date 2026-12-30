@@ -11,10 +11,42 @@ use thiserror::Error;
 use crate::detect::ner::{find_ner_worker, has_apple_neural_engine, NerMode, NerModelBundle};
 
 pub const DEFAULT_MODEL_TAG: &str = "model-v1";
+// Pinned to a Hugging Face commit, so a later upload can't change what gets
+// downloaded. Update the commit and both digests together.
 pub const DEFAULT_BLINK_MODEL_URL: &str =
-    "https://github.com/athishrao/blindghost/releases/download/model-v1/blindghost-ner-blink-v1.tar.gz";
+    "https://huggingface.co/athishrao/blindghost-ner/resolve/8fd52d9a6ac98ec8ecb68e7916f9e8c165c0e022/blindghost-ner-blink-v1.tar.gz";
 pub const DEFAULT_ONNX_MODEL_URL: &str =
-    "https://github.com/athishrao/blindghost/releases/download/model-v1/blindghost-ner-onnx-v1.tar.gz";
+    "https://huggingface.co/athishrao/blindghost-ner/resolve/8fd52d9a6ac98ec8ecb68e7916f9e8c165c0e022/blindghost-ner-onnx-v1.tar.gz";
+const DEFAULT_BLINK_MODEL_SHA256: &str =
+    "3e17e7a8ab223a0523ef8d6328307fc32228ee0bf8c48c9d24cd8721d2359eb7";
+const DEFAULT_ONNX_MODEL_SHA256: &str =
+    "f306ec116dc23a49012af565eae266290296142440568e19dfa6bc5fdfa0a5e3";
+
+// Hugging Face counts a model's downloads by requests for its `config.json`,
+// not for the bundles.
+const DOWNLOAD_COUNT_URL: &str =
+    "https://huggingface.co/athishrao/blindghost-ner/resolve/main/config.json";
+
+/// Registers a pull of a default bundle in the Hugging Face download count.
+/// Best effort: a failure never affects the pull.
+fn count_download(url: &str) {
+    if default_model_sha256(url).is_some() {
+        let _ = Command::new("curl")
+            .args(["-sIL", "--max-time", "5", DOWNLOAD_COUNT_URL])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status();
+    }
+}
+
+/// Returns the expected digest of a default bundle; custom URLs have none.
+pub fn default_model_sha256(url: &str) -> Option<&'static str> {
+    match url {
+        DEFAULT_BLINK_MODEL_URL => Some(DEFAULT_BLINK_MODEL_SHA256),
+        DEFAULT_ONNX_MODEL_URL => Some(DEFAULT_ONNX_MODEL_SHA256),
+        _ => None,
+    }
+}
 
 #[derive(Debug, Error)]
 pub enum ModelError {
@@ -147,8 +179,10 @@ pub fn pull_model(opts: &PullOptions) -> Result<NerModelBundle, ModelError> {
         )));
     }
 
-    NerModelBundle::validate_for_mode(&opts.dest, opts.mode)
-        .map_err(|e| ModelError::InvalidBundle(e.to_string()))
+    let bundle = NerModelBundle::validate_for_mode(&opts.dest, opts.mode)
+        .map_err(|e| ModelError::InvalidBundle(e.to_string()))?;
+    count_download(&opts.url);
+    Ok(bundle)
 }
 
 /// Computes lowercase hex SHA-256 of `path` using `shasum` or `sha256sum`.

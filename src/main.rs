@@ -8,8 +8,8 @@ use blindghost::config::{
 };
 use blindghost::detect::ner::{NerMode, NerModeChoice};
 use blindghost::model::{
-    default_model_dir, default_model_mode, default_model_url, inspect_local_models, pull_model,
-    PullOptions,
+    default_model_dir, default_model_mode, default_model_sha256, default_model_url,
+    inspect_local_models, pull_model, PullOptions,
 };
 use blindghost::proxy::start_proxy;
 use blindghost::scan::scan_path;
@@ -320,6 +320,7 @@ async fn main() -> ExitCode {
                 let url = url
                     .or_else(|| std::env::var("BLINDGHOST_MODEL_URL").ok().filter(|s| !s.is_empty()))
                     .unwrap_or_else(|| default_model_url(mode).to_string());
+                let sha256 = sha256.or_else(|| default_model_sha256(&url).map(str::to_string));
                 println!("Pulling {mode_name} model:");
                 println!("  from: {url}");
                 println!("  into: {}", dest.display());

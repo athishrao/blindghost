@@ -74,6 +74,10 @@ blindghost claude --ner-mode blink
 blindghost claude --ner-model /path/to/model --ner-mode auto
 ```
 
+ONNX runs on the CPU on Apple Silicon and Linux. It is not available on Intel Macs, which have no prebuilt ONNX Runtime. It adds about 27 MB to the binary; `cargo build --release --no-default-features` leaves it out.
+
+After downloading a default model, `model pull` also requests the repo's `config.json` from Hugging Face so the download is counted.
+
 Models are cached in `~/.cache/blindghost/models/{blink,onnx}` (respecting `XDG_CACHE_HOME`). You can override the download URL with `--url` or `BLINDGHOST_MODEL_URL`, and verify integrity with `--sha256 <hex>`.
 
 ## Supported Agents

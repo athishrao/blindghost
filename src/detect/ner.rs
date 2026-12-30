@@ -24,6 +24,9 @@ pub const DEFAULT_MODEL_MAX_CHARS: usize = 600;
 pub const DEFAULT_MODEL_OVERLAP_CHARS: usize = 96;
 pub const DEFAULT_MODEL_MAX_TOKENS: usize = 256;
 
+#[cfg(all(feature = "ner", not(all(target_os = "macos", target_arch = "x86_64"))))]
+mod onnx;
+
 #[derive(Debug, Error)]
 pub enum NerError {
     #[error("NER model directory '{0}' does not exist")]
@@ -49,8 +52,10 @@ pub enum NerError {
         "no usable NER model found in '{0}' (expected CoreML bundle for Blink mode on Apple Silicon, or model.int8.onnx for ONNX mode)"
     )]
     NoUsableModel(PathBuf),
-    #[error("ONNX NER support is not enabled in this build; build with --features ner to enable it")]
+    #[error("ONNX NER is not available in this build (it needs the `ner` feature, and is unsupported on Intel Macs)")]
     FeatureDisabled,
+    #[error("ONNX Runtime error: {0}")]
+    OnnxRuntime(String),
 }
 
 /// Pluggable NER backend returning non-overlapping detections in byte offsets.
@@ -256,7 +261,7 @@ pub fn load_ner_backend(dir: impl AsRef<Path>) -> Result<(Box<dyn NerBackend>, N
 /// Attempts to load an NER backend from `dir` using the requested `NerModeChoice`.
 ///
 /// In `Blink` mode, spawns the persistent `ner_worker` stdio process (CoreML ANE).
-/// In `Standard` (ONNX) mode, returns `FeatureDisabled` until `ort`/`tokenizers` are enabled.
+/// In `Standard` (ONNX) mode, runs ONNX Runtime in-process.
 pub fn load_ner_backend_with_mode(
     dir: impl AsRef<Path>,
     choice: NerModeChoice,
@@ -272,13 +277,13 @@ pub fn load_ner_backend_with_mode(
             Ok((Box::new(backend), NerMode::Blink))
         }
         NerMode::Standard => {
-            #[cfg(feature = "ner")]
+            // Intel Macs have no prebuilt ONNX Runtime, so they are left out.
+            #[cfg(all(feature = "ner", not(all(target_os = "macos", target_arch = "x86_64"))))]
             {
-                // Hook for `ort` + `tokenizers` session.
-                let _ = bundle;
-                Err(NerError::FeatureDisabled)
+                let backend = onnx::OnnxNerBackend::load(&bundle)?;
+                Ok((Box::new(backend), NerMode::Standard))
             }
-            #[cfg(not(feature = "ner"))]
+            #[cfg(not(all(feature = "ner", not(all(target_os = "macos", target_arch = "x86_64")))))]
             {
                 let _ = bundle;
                 Err(NerError::FeatureDisabled)
@@ -385,42 +390,55 @@ impl BlinkNerBackend {
 
 impl NerBackend for BlinkNerBackend {
     fn scan(&self, text: &str) -> Vec<Detection> {
-        if text.is_empty() {
-            return Vec::new();
-        }
-        let ranges = chunk_text_ranges(text, DEFAULT_MODEL_MAX_CHARS, DEFAULT_MODEL_OVERLAP_CHARS);
-        let mut all_spans: Vec<Detection> = Vec::new();
-
-        for (chunk_start, chunk_end) in ranges {
-            let chunk = &text[chunk_start..chunk_end];
-            let encoded = self.tokenizer.encode(chunk, DEFAULT_MODEL_MAX_TOKENS);
-            let pred_ids = match self.worker.lock() {
-                Ok(mut w) => match w.predict(encoded.input_ids, encoded.attention_mask) {
-                    Ok(preds) => preds,
-                    Err(err) => {
-                        tracing::warn!("blink worker error: {err}");
-                        continue;
-                    }
-                },
-                Err(_) => continue,
-            };
-
-            for mut span in decode_bio_spans(chunk, &self.labels, &encoded.offsets, &pred_ids) {
-                span.start += chunk_start;
-                span.end += chunk_start;
-                if all_spans
-                    .iter()
-                    .any(|d| span.start < d.end && span.end > d.start)
-                {
-                    continue;
-                }
-                all_spans.push(span);
-            }
-        }
-
-        all_spans.sort_by_key(|d| (d.start, d.end));
-        all_spans
+        scan_chunks(text, &self.tokenizer, &self.labels, |chunk| {
+            let mut worker = self
+                .worker
+                .lock()
+                .map_err(|e| NerError::WorkerProtocol(e.to_string()))?;
+            worker.predict(chunk.input_ids.clone(), chunk.attention_mask.clone())
+        })
     }
+}
+
+/// Runs `predict` over overlapping chunks of `text` and merges the labelled spans.
+fn scan_chunks(
+    text: &str,
+    tokenizer: &WordPieceTokenizer,
+    labels: &[String],
+    mut predict: impl FnMut(&EncodedChunk) -> Result<Vec<usize>, NerError>,
+) -> Vec<Detection> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let ranges = chunk_text_ranges(text, DEFAULT_MODEL_MAX_CHARS, DEFAULT_MODEL_OVERLAP_CHARS);
+    let mut all_spans: Vec<Detection> = Vec::new();
+
+    for (chunk_start, chunk_end) in ranges {
+        let chunk = &text[chunk_start..chunk_end];
+        let encoded = tokenizer.encode(chunk, DEFAULT_MODEL_MAX_TOKENS);
+        let pred_ids = match predict(&encoded) {
+            Ok(preds) => preds,
+            Err(err) => {
+                tracing::warn!("NER inference error: {err}");
+                continue;
+            }
+        };
+
+        for mut span in decode_bio_spans(chunk, labels, &encoded.offsets, &pred_ids) {
+            span.start += chunk_start;
+            span.end += chunk_start;
+            if all_spans
+                .iter()
+                .any(|d| span.start < d.end && span.end > d.start)
+            {
+                continue;
+            }
+            all_spans.push(span);
+        }
+    }
+
+    all_spans.sort_by_key(|d| (d.start, d.end));
+    all_spans
 }
 
 struct EncodedChunk {
