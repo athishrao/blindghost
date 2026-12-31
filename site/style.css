@@ -275,6 +275,10 @@ td.num, th.num { text-align: right; font-family: var(--mono); }
 }
 .modal-close:hover { color: var(--text); border-color: var(--accent); }
 .modal .lede { font-size: 0.95rem; margin-bottom: 1rem; }
+.modal-label { margin: 0.9rem 0 0.4rem; font-size: 0.8rem; font-weight: 600; color: var(--muted); text-transform: uppercase; letter-spacing: 0.06em; }
+.modal-links { margin: 0.75rem 0 0; font-size: 0.88rem; color: var(--muted); }
+.modal-links a { color: var(--accent); text-decoration: none; }
+.modal-links a:hover { text-decoration: underline; }
 
 @media (max-width: 920px) {
   .nav-inner { flex-wrap: wrap; justify-content: space-between; row-gap: 0; padding-top: 0.6rem; }

@@ -115,17 +115,32 @@ API_KEY = os.environ["API_KEY"]</pre>
   <div class="modal-head">
     <div>
       <p class="eyebrow">Install</p>
-      <h2 id="install-dialog-title">Build &amp; run</h2>
+      <h2 id="install-dialog-title">Install &amp; run</h2>
     </div>
     <button class="modal-close" type="button" data-close-dialog aria-label="Close">&times;</button>
   </div>
+  <p class="modal-label">Homebrew (macOS &amp; Linux)</p>
   <div class="code">
-    <pre id="cmd-install" tabindex="0">cargo build --release
-./target/release/blindghost claude
-./target/release/blindghost codex
-./target/release/blindghost agy</pre>
+    <pre id="cmd-brew" tabindex="0">brew tap athishrao/tap
+brew install blindghost
+
+blindghost claude
+blindghost codex
+blindghost agy</pre>
+    <button type="button" data-copy="cmd-brew">Copy</button>
+  </div>
+  <p class="modal-label">Build from source</p>
+  <div class="code">
+    <pre id="cmd-install" tabindex="0">git clone https://github.com/athishrao/blindghost.git
+cd blindghost
+cargo build --release</pre>
     <button type="button" data-copy="cmd-install">Copy</button>
   </div>
+  <p class="modal-links">
+    <a href="https://github.com/athishrao/blindghost" target="_blank" rel="noopener">GitHub repository</a>
+    ·
+    <a href="https://github.com/athishrao/blindghost/releases/latest" target="_blank" rel="noopener">Latest release</a>
+  </p>
 </dialog>
 
 <footer>
@@ -136,6 +151,7 @@ API_KEY = os.environ["API_KEY"]</pre>
       <a href="#how">How it works</a>
       <a href="#benchmarks">Speed</a>
       <a href="#faq">FAQ</a>
+      <a href="https://github.com/athishrao/blindghost" target="_blank" rel="noopener">GitHub</a>
     </nav>
   </div>
 </footer>
