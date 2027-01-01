@@ -1,6 +1,6 @@
 [package]
 name = "blindghost"
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 description = "Single-binary local PHI/PII/secret scrubber proxy for AI coding agents"

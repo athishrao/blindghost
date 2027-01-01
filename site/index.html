@@ -80,7 +80,7 @@ API_KEY = os.environ["API_KEY"]</pre>
       <li><b>1</b><h3>Intercept</h3><p>Spawns an ephemeral loopback proxy and strips <code>Accept-Encoding</code>.</p></li>
       <li><b>2</b><h3>Scrub</h3><p>Replaces API keys, <code>.env</code> secrets, DB URLs, and PII with session placeholders.</p></li>
       <li><b>3</b><h3>Restore &amp; Guard</h3><p>Rehydrates SSE streams, JSON, and tool calls—while keeping placeholders masked in risky commands (<code>curl</code>, <code>ssh</code>, <code>base64</code>).</p></li>
-      <li><b>4</b><h3>Dashboard</h3><p>Live local UI at <code>/__blindghost/</code> (pause, allowlist, egress toggle).</p></li>
+      <li><b>4</b><h3>Dashboard</h3><p>Live local UI at <code>127.0.0.1:8787/__blindghost/</code> (or add <code>--open</code>) for pause, allowlist, engine switch, and egress toggle.</p></li>
     </ol>
   </section>
 
@@ -105,7 +105,7 @@ API_KEY = os.environ["API_KEY"]</pre>
   <section id="faq">
     <p class="eyebrow">FAQ</p>
     <h2>Questions</h2>
-    <details><summary>Does anything touch disk?</summary><p>No. Placeholders live in memory only and drop on exit.</p></details>
+    <details><summary>Does anything touch disk?</summary><p>No secrets or placeholders ever touch disk—the vault lives in memory only and drops on exit. Only optional preferences (port, NER mode, auto-open) from <code>blindghost init</code> are saved to <code>~/.config/blindghost/config.toml</code>.</p></details>
     <details><summary>Does it break Claude thinking blocks?</summary><p>No. Signed <code>thinking</code> and <code>redacted_thinking</code> blocks pass through byte-for-byte.</p></details>
     <details><summary>License?</summary><p>MIT.</p></details>
   </section>
@@ -123,6 +123,9 @@ API_KEY = os.environ["API_KEY"]</pre>
   <div class="code">
     <pre id="cmd-brew" tabindex="0">brew tap athishrao/tap
 brew install blindghost
+
+# Optional setup (port 8787, local NER model, auto-open dashboard)
+blindghost init
 
 blindghost claude
 blindghost codex

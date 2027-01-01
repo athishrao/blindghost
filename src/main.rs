@@ -1,9 +1,11 @@
+use std::io::{self, IsTerminal, Write};
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use blindghost::config::{
-    Config, DEFAULT_ANTHROPIC_UPSTREAM, DEFAULT_BIND_ADDR, DEFAULT_GEMINI_UPSTREAM,
+    load_user_prefs, save_user_prefs, user_config_path, Config, UserPrefs,
+    DEFAULT_ANTHROPIC_UPSTREAM, DEFAULT_BIND_ADDR, DEFAULT_DASHBOARD_PORT, DEFAULT_GEMINI_UPSTREAM,
     DEFAULT_OPENAI_UPSTREAM,
 };
 use blindghost::detect::ner::{NerMode, NerModeChoice};
@@ -48,6 +50,8 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
+    /// Interactive setup for dashboard port, optional local NER model, and defaults
+    Init,
     /// Run the standalone local proxy
     Proxy {
         #[arg(long, default_value = DEFAULT_BIND_ADDR)]
@@ -69,8 +73,8 @@ enum Commands {
         anthropic_upstream: String,
         #[arg(long)]
         ner_model: Option<PathBuf>,
-        #[arg(long, value_enum, default_value_t = CliNerMode::Auto)]
-        ner_mode: CliNerMode,
+        #[arg(long, value_enum)]
+        ner_mode: Option<CliNerMode>,
         /// Open the local dashboard in your default browser on launch
         #[arg(long)]
         open: bool,
@@ -83,8 +87,8 @@ enum Commands {
         openai_upstream: String,
         #[arg(long)]
         ner_model: Option<PathBuf>,
-        #[arg(long, value_enum, default_value_t = CliNerMode::Auto)]
-        ner_mode: CliNerMode,
+        #[arg(long, value_enum)]
+        ner_mode: Option<CliNerMode>,
         /// Open the local dashboard in your default browser on launch
         #[arg(long)]
         open: bool,
@@ -97,8 +101,8 @@ enum Commands {
         gemini_upstream: String,
         #[arg(long)]
         ner_model: Option<PathBuf>,
-        #[arg(long, value_enum, default_value_t = CliNerMode::Auto)]
-        ner_mode: CliNerMode,
+        #[arg(long, value_enum)]
+        ner_mode: Option<CliNerMode>,
         /// Open the local dashboard in your default browser on launch
         #[arg(long)]
         open: bool,
@@ -164,11 +168,163 @@ fn resolve_cli_model_dir(ner_model: Option<PathBuf>, ner_mode: CliNerMode) -> Op
     }
 }
 
+fn prompt_line(label: &str) -> io::Result<String> {
+    print!("{label}");
+    io::stdout().flush()?;
+    let mut buf = String::new();
+    io::stdin().read_line(&mut buf)?;
+    Ok(buf.trim().to_string())
+}
+
+fn prompt_yes_no(question: &str, default_yes: bool) -> io::Result<bool> {
+    let hint = if default_yes { "[Y/n]" } else { "[y/N]" };
+    let ans = prompt_line(&format!("{question} {hint} "))?;
+    if ans.is_empty() {
+        return Ok(default_yes);
+    }
+    Ok(matches!(ans.to_ascii_lowercase().as_str(), "y" | "yes"))
+}
+
+fn run_init_interactive() -> io::Result<UserPrefs> {
+    println!("\nBlindghost setup (preferences only — secrets never touch disk)\n");
+    let existing = load_user_prefs().unwrap_or_default();
+
+    let port_input = prompt_line(&format!(
+        "Dashboard port [{}]: ",
+        if existing.port > 0 {
+            existing.port
+        } else {
+            DEFAULT_DASHBOARD_PORT
+        }
+    ))?;
+    let port = if port_input.is_empty() {
+        existing.port
+    } else {
+        match port_input.parse::<u16>() {
+            Ok(p) if p > 0 => p,
+            _ => {
+                eprintln!("Invalid port '{port_input}', keeping {}.", existing.port);
+                existing.port
+            }
+        }
+    };
+
+    let st = inspect_local_models();
+    let rec_mode = default_model_mode();
+    let (rec_flag, rec_label, rec_ready) = match rec_mode {
+        NerMode::Blink => ("blink", "Blink CoreML ANE (~9.8 ms p50)", st.blink_ready),
+        NerMode::Standard => ("onnx", "ONNX INT8 CPU (~100 ms p50, 63 MB)", st.onnx_ready),
+    };
+
+    let mut ner_mode = "regex".to_string();
+    if rec_ready {
+        if prompt_yes_no(
+            &format!("Local NER model ({rec_label}) is cached. Enable it by default?"),
+            true,
+        )? {
+            ner_mode = rec_flag.to_string();
+        }
+    } else if prompt_yes_no(
+        &format!("Download local NER model for free-text names & addresses ({rec_label})?"),
+        false,
+    )? {
+        if let Some(dest) = default_model_dir(rec_mode) {
+            let url = default_model_url(rec_mode).to_string();
+            let sha256 = default_model_sha256(&url).map(str::to_string);
+            println!("Downloading {rec_flag} model...");
+            match pull_model(&PullOptions {
+                mode: rec_mode,
+                url,
+                sha256,
+                dest,
+            }) {
+                Ok(bundle) => {
+                    println!("Ready: {}", bundle.dir.display());
+                    ner_mode = rec_flag.to_string();
+                }
+                Err(err) => {
+                    eprintln!("Download failed ({err}); keeping regex-only mode.");
+                }
+            }
+        } else {
+            eprintln!("Could not determine cache directory; keeping regex-only mode.");
+        }
+    }
+
+    let open_dashboard = prompt_yes_no(
+        "Auto-open the dashboard in your browser on launch?",
+        existing.open_dashboard,
+    )?;
+
+    let prefs = UserPrefs {
+        port,
+        ner_mode,
+        open_dashboard,
+    };
+    let path = save_user_prefs(&prefs)?;
+    println!("\nSaved config to {}", path.display());
+    println!("  port:           {}", prefs.port);
+    println!("  ner_mode:       {}", prefs.ner_mode);
+    println!("  open_dashboard: {}\n", prefs.open_dashboard);
+    Ok(prefs)
+}
+
+fn prepare_agent_config(
+    mut cfg: Config,
+    cli_ner_model: Option<PathBuf>,
+    cli_ner_mode: Option<CliNerMode>,
+    cli_open: bool,
+) -> (Config, bool) {
+    let prefs = match load_user_prefs() {
+        Some(p) => p,
+        None => {
+            if io::stdin().is_terminal() {
+                let path_hint = user_config_path()
+                    .map(|p| p.display().to_string())
+                    .unwrap_or_else(|| "~/.config/blindghost/config.toml".to_string());
+                eprintln!("No config found at {path_hint}.");
+                match prompt_yes_no("Run quick setup now? ('blindghost init')", true) {
+                    Ok(true) => run_init_interactive().unwrap_or_default(),
+                    _ => {
+                        eprintln!("Using defaults (run 'blindghost init' anytime).\n");
+                        UserPrefs::default()
+                    }
+                }
+            } else {
+                UserPrefs::default()
+            }
+        }
+    };
+
+    cfg.bind_addr = prefs.bind_addr();
+
+    let effective_mode = match cli_ner_mode {
+        Some(m) => m,
+        None => match prefs.ner_mode.as_str() {
+            "blink" => CliNerMode::Blink,
+            "onnx" => CliNerMode::Onnx,
+            _ => CliNerMode::Auto,
+        },
+    };
+    cfg.ner_model = resolve_cli_model_dir(cli_ner_model, effective_mode);
+    cfg.ner_mode = effective_mode.into();
+
+    let open = cli_open || prefs.open_dashboard;
+    (cfg, open)
+}
+
 #[tokio::main]
 async fn main() -> ExitCode {
     let cli = Cli::parse();
 
     match cli.command {
+        Commands::Init => match run_init_interactive() {
+            Ok(_) => ExitCode::SUCCESS,
+            Err(err) => {
+                eprintln!("blindghost init error: {err}");
+                ExitCode::FAILURE
+            }
+        },
         Commands::Proxy {
             bind,
             anthropic_upstream,
@@ -207,12 +363,15 @@ async fn main() -> ExitCode {
             open,
             args,
         } => {
-            let cfg = Config {
-                anthropic_upstream,
-                ner_model: resolve_cli_model_dir(ner_model, ner_mode),
-                ner_mode: ner_mode.into(),
-                ..Config::default()
-            };
+            let (cfg, open) = prepare_agent_config(
+                Config {
+                    anthropic_upstream,
+                    ..Config::default()
+                },
+                ner_model,
+                ner_mode,
+                open,
+            );
             match run_agent_with_options(AgentKind::Claude, cfg, &args, open).await {
                 Ok(code) => code,
                 Err(err) => {
@@ -228,12 +387,15 @@ async fn main() -> ExitCode {
             open,
             args,
         } => {
-            let cfg = Config {
-                openai_upstream,
-                ner_model: resolve_cli_model_dir(ner_model, ner_mode),
-                ner_mode: ner_mode.into(),
-                ..Config::default()
-            };
+            let (cfg, open) = prepare_agent_config(
+                Config {
+                    openai_upstream,
+                    ..Config::default()
+                },
+                ner_model,
+                ner_mode,
+                open,
+            );
             match run_agent_with_options(AgentKind::Codex, cfg, &args, open).await {
                 Ok(code) => code,
                 Err(err) => {
@@ -249,12 +411,15 @@ async fn main() -> ExitCode {
             open,
             args,
         } => {
-            let cfg = Config {
-                gemini_upstream,
-                ner_model: resolve_cli_model_dir(ner_model, ner_mode),
-                ner_mode: ner_mode.into(),
-                ..Config::default()
-            };
+            let (cfg, open) = prepare_agent_config(
+                Config {
+                    gemini_upstream,
+                    ..Config::default()
+                },
+                ner_model,
+                ner_mode,
+                open,
+            );
             match run_agent_with_options(AgentKind::Agy, cfg, &args, open).await {
                 Ok(code) => code,
                 Err(err) => {

@@ -415,7 +415,9 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
         });
         const missing = ['blink', 'onnx'].filter(m => !avail.has(m)).map(m => modeLabels[m]);
         el('engine-note').hidden = !missing.length;
-        el('engine-note').textContent = missing.join(' and ') + ' not loaded. Start with --ner-model <dir> to enable a local model.';
+        el('engine-note').textContent = d.ner_cached_mode
+          ? (missing.join(' and ') + ' not loaded. Start with --ner-mode ' + d.ner_cached_mode + ' to enable your cached model.')
+          : (missing.join(' and ') + ' not loaded. Run "blindghost model pull" to download a local model.');
 
         const banner = el('ner-banner');
         const nerLoaded = avail.has('blink') || avail.has('onnx');

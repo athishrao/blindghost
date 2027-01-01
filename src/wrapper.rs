@@ -59,18 +59,25 @@ fn open_browser(url: &str) {
 async fn bind_agent_proxy(
     config: Config,
 ) -> Result<(SocketAddr, tokio::task::JoinHandle<()>), ProxyError> {
-    if config.bind_addr.port() == 0 {
-        let preferred = Config {
+    let target = if config.bind_addr.port() == 0 {
+        Config {
             bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), PREFERRED_AGENT_PORT),
             ..config.clone()
-        };
-        match start_proxy(preferred).await {
-            Ok(started) => return Ok(started),
-            Err(ProxyError::Io(e)) if e.kind() == io::ErrorKind::AddrInUse => {}
-            Err(err) => return Err(err),
         }
+    } else {
+        config.clone()
+    };
+    match start_proxy(target).await {
+        Ok(started) => Ok(started),
+        Err(ProxyError::Io(e)) if e.kind() == io::ErrorKind::AddrInUse => {
+            let ephemeral = Config {
+                bind_addr: SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 0),
+                ..config
+            };
+            start_proxy(ephemeral).await
+        }
+        Err(err) => Err(err),
     }
-    start_proxy(config).await
 }
 
 /// Starts a local proxy and runs `binary` with its base URL pointing at the

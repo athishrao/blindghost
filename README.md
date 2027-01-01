@@ -37,6 +37,9 @@ cargo build --release
 ### Run
 
 ```bash
+# Optional interactive setup (port, local NER model download, auto-open dashboard)
+blindghost init
+
 # Run your coding CLI through a local proxy (vault wiped on exit)
 blindghost claude
 blindghost codex
