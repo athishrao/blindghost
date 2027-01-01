@@ -267,6 +267,12 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
     .banner[hidden] { display: none; }
     .banner code { font-family: var(--mono); background: #111117; border: 1px solid var(--border); padding: 0.15rem 0.45rem; border-radius: 6px; font-size: 0.8rem; color: #e8e9f2; }
     .banner-actions { display: flex; align-items: center; gap: 0.45rem; }
+    .sessions-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 0.45rem; }
+    .sessions-bar[hidden] { display: none; }
+    .session-tab { display: inline-flex; align-items: center; gap: 0.4rem; padding: 0.32rem 0.7rem; border-radius: 999px; border: 1px solid var(--border); background: var(--surface); color: var(--muted); font: inherit; font-size: 0.8rem; cursor: pointer; }
+    .session-tab:hover { border-color: var(--accent); color: var(--text); }
+    .session-tab.active { background: var(--accent-dim); border-color: var(--accent); color: var(--text); font-weight: 600; }
+    .session-tab .mono { font-size: 0.74rem; opacity: 0.8; }
     @media (max-width: 820px) { .grid { grid-template-columns: repeat(2, 1fr); } }
   </style>
 </head>
@@ -291,6 +297,10 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
         <button class="btn" type="button" id="ner-banner-copy">Copy</button>
         <button class="btn" type="button" id="ner-banner-dismiss" aria-label="Dismiss">&times;</button>
       </div>
+    </div>
+    <div class="sessions-bar" id="sessions-bar" hidden>
+      <span class="muted" style="font-size:.78rem">Sessions:</span>
+      <div id="sessions-list" style="display:flex;flex-wrap:wrap;gap:.45rem"></div>
     </div>
     <section class="grid">
       <div class="card"><div class="label">Requests</div><div class="value" id="stat-req">0</div></div>
@@ -359,12 +369,32 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
     }
 
     let nerBannerDismissed = false;
+    let selectedSession = null;
     async function refresh() {
       try {
-        const res = await fetch('/__blindghost/api/status', { signal: AbortSignal.timeout(3000) });
+        const qs = selectedSession ? ('?session=' + encodeURIComponent(selectedSession)) : '';
+        const res = await fetch('/__blindghost/api/status' + qs, { signal: AbortSignal.timeout(3000) });
         if (!res.ok) throw new Error('status ' + res.status);
         const d = await res.json();
         setOffline(false);
+
+        const sessions = d.sessions || [];
+        if (selectedSession && !sessions.some(s => s.id === selectedSession)) {
+          selectedSession = sessions.length ? sessions[0].id : null;
+        } else if (!selectedSession && sessions.length) {
+          selectedSession = d.session_id || sessions[0].id;
+        }
+        const sbar = el('sessions-bar');
+        const slist = el('sessions-list');
+        const showSessions = sessions.length > 1 || (sessions.length === 1 && sessions[0].id !== 'default');
+        sbar.hidden = !showSessions;
+        if (showSessions) {
+          render(slist, sessions.map(s => {
+            const active = s.id === (selectedSession || d.session_id) ? ' active' : '';
+            const count = s.total_replacements ? (' · ' + s.total_replacements + ' scrubbed') : '';
+            return `<button type="button" class="session-tab${active}" data-session="${esc(s.id)}">${esc(s.label)} <span class="mono">#${esc(s.id)}</span>${esc(count)}</button>`;
+          }).join(''));
+        }
         el('ver').textContent = 'v' + d.version;
         el('stat-req').textContent = d.total_requests;
         el('stat-rep').textContent = d.total_replacements;
@@ -472,10 +502,18 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
       await fetch('/__blindghost/api/allowlist', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({ action, value })
+        body: JSON.stringify({ action, value, session: selectedSession })
       });
       refresh();
     }
+
+    el('sessions-list').onclick = e => {
+      const b = e.target.closest('[data-session]');
+      if (b) {
+        selectedSession = b.dataset.session;
+        refresh();
+      }
+    };
 
     el('allow-list').onclick = e => {
       const b = e.target.closest('[data-rm]');
@@ -487,7 +525,7 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
       await fetch('/__blindghost/api/egress_guard', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({ enabled })
+        body: JSON.stringify({ enabled, session: selectedSession })
       });
       refresh();
     };
@@ -497,7 +535,7 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
       await fetch('/__blindghost/api/passthrough', {
         method: 'POST',
         headers: {'Content-Type': 'application/json'},
-        body: JSON.stringify({ passthrough: !paused })
+        body: JSON.stringify({ passthrough: !paused, session: selectedSession })
       });
       refresh();
     };
@@ -508,7 +546,7 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
         await fetch('/__blindghost/api/detector', {
           method: 'POST',
           headers: {'Content-Type': 'application/json'},
-          body: JSON.stringify({ mode: b.dataset.mode })
+          body: JSON.stringify({ mode: b.dataset.mode, session: selectedSession })
         });
         refresh();
       };

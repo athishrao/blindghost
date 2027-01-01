@@ -5,13 +5,14 @@
 //! - Fails closed: blocks non-empty compressed, non-JSON, or unparseable
 //!   request bodies instead of forwarding them unscanned.
 
+use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use hyper::body::{Body, Bytes, Frame, Incoming, SizeHint};
 use hyper::header::{
@@ -75,19 +76,75 @@ impl ProxyError {
     }
 }
 
-/// Shared proxy state scoped to a single CLI session.
-pub struct ProxyState {
-    pub config: Config,
-    pub detector_regex: Detector,
-    pub detector_ner: Option<Detector>,
-    pub ner_mode_loaded: Option<NerMode>,
-    pub ner_enabled: AtomicBool,
-    pub ner_cached_mode: Option<&'static str>,
+/// Isolated state for a single agent session (own vault, stats, allowlist, toggles).
+pub struct SessionState {
+    pub id: String,
+    pub label: String,
+    pub created_at_ms: u64,
     pub vault: Arc<Mutex<Vault>>,
     pub stats: Mutex<SessionStats>,
     pub allowlist: Mutex<Vec<String>>,
     pub passthrough: AtomicBool,
     pub egress_guard: AtomicBool,
+    pub ner_enabled: AtomicBool,
+}
+
+impl SessionState {
+    pub fn new(id: String, label: String, ner_enabled: bool) -> Self {
+        let created_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        Self {
+            id,
+            label,
+            created_at_ms,
+            vault: Arc::new(Mutex::new(Vault::new())),
+            stats: Mutex::new(SessionStats::default()),
+            allowlist: Mutex::new(Vec::new()),
+            passthrough: AtomicBool::new(false),
+            egress_guard: AtomicBool::new(true),
+            ner_enabled: AtomicBool::new(ner_enabled),
+        }
+    }
+
+    pub fn detector_mode(&self, loaded: Option<NerMode>) -> &'static str {
+        match loaded {
+            Some(NerMode::Blink) if self.ner_enabled.load(Ordering::Relaxed) => "blink",
+            Some(NerMode::Standard) if self.ner_enabled.load(Ordering::Relaxed) => "onnx",
+            _ => "regex",
+        }
+    }
+
+    pub fn summary_json(&self, loaded: Option<NerMode>) -> Value {
+        let stats = self.stats.lock().expect("stats poisoned");
+        let vault_entries = self.vault.lock().expect("vault poisoned").len();
+        serde_json::json!({
+            "id": self.id,
+            "label": self.label,
+            "created_at_ms": self.created_at_ms,
+            "total_requests": stats.total_requests,
+            "total_replacements": stats.total_replacements,
+            "blocked_requests": stats.blocked_requests,
+            "vault_entries": vault_entries,
+            "passthrough": self.passthrough.load(Ordering::Relaxed),
+            "egress_guard": self.egress_guard.load(Ordering::Relaxed),
+            "detector_mode": self.detector_mode(loaded),
+        })
+    }
+}
+
+/// Shared proxy daemon state. Each session gets its own isolated `SessionState`
+/// and in-memory vault, while sharing the loaded NER model and TLS connector.
+pub struct ProxyState {
+    pub config: Config,
+    pub detector_regex: Detector,
+    pub detector_ner: Option<Detector>,
+    pub ner_mode_loaded: Option<NerMode>,
+    pub ner_cached_mode: Option<&'static str>,
+    pub default_session: Arc<SessionState>,
+    pub sessions: Mutex<BTreeMap<String, Arc<SessionState>>>,
+    pub next_session_id: AtomicU64,
     pub tls_connector: TlsConnector,
     pub next_request_id: AtomicU64,
 }
@@ -106,7 +163,7 @@ impl ProxyState {
         } else {
             (None, None)
         };
-        let ner_enabled = AtomicBool::new(ner_mode_loaded.is_some());
+        let ner_default_on = ner_mode_loaded.is_some();
         let local_models = inspect_local_models();
         let ner_cached_mode = if local_models.blink_ready && local_models.has_ane {
             Some("blink")
@@ -125,53 +182,100 @@ impl ProxyState {
             .with_root_certificates(root_store)
             .with_no_client_auth();
 
+        let default_session = Arc::new(SessionState::new(
+            "default".to_string(),
+            "default".to_string(),
+            ner_default_on,
+        ));
+
         Ok(Self {
             config,
             detector_regex,
             detector_ner,
             ner_mode_loaded,
-            ner_enabled,
             ner_cached_mode,
-            vault: Arc::new(Mutex::new(Vault::new())),
-            stats: Mutex::new(SessionStats::default()),
-            allowlist: Mutex::new(Vec::new()),
-            passthrough: AtomicBool::new(false),
-            egress_guard: AtomicBool::new(true),
+            default_session,
+            sessions: Mutex::new(BTreeMap::new()),
+            next_session_id: AtomicU64::new(1),
             tls_connector: TlsConnector::from(Arc::new(tls_config)),
             next_request_id: AtomicU64::new(1),
         })
     }
 
-    pub fn active_detector(&self) -> &Detector {
-        if self.ner_enabled.load(Ordering::Relaxed) {
+    pub fn active_detector_for(&self, session: &SessionState) -> &Detector {
+        if session.ner_enabled.load(Ordering::Relaxed) {
             self.detector_ner.as_ref().unwrap_or(&self.detector_regex)
         } else {
             &self.detector_regex
         }
     }
 
-    pub fn detector_status(&self) -> (&'static str, Vec<&'static str>) {
+    pub fn available_modes(&self) -> Vec<&'static str> {
         let mut available = vec!["regex"];
-        let active = match self.ner_mode_loaded {
-            Some(NerMode::Blink) => {
-                available.push("blink");
-                if self.ner_enabled.load(Ordering::Relaxed) {
-                    "blink"
-                } else {
-                    "regex"
-                }
-            }
-            Some(NerMode::Standard) => {
-                available.push("onnx");
-                if self.ner_enabled.load(Ordering::Relaxed) {
-                    "onnx"
-                } else {
-                    "regex"
-                }
-            }
-            None => "regex",
-        };
-        (active, available)
+        match self.ner_mode_loaded {
+            Some(NerMode::Blink) => available.push("blink"),
+            Some(NerMode::Standard) => available.push("onnx"),
+            None => {}
+        }
+        available
+    }
+
+    pub fn create_session(&self, label: String) -> Arc<SessionState> {
+        let seq = self.next_session_id.fetch_add(1, Ordering::Relaxed);
+        let id = format!("{seq:04x}");
+        let ner_on = self.ner_mode_loaded.is_some();
+        let session = Arc::new(SessionState::new(id.clone(), label, ner_on));
+        self.sessions
+            .lock()
+            .expect("sessions poisoned")
+            .insert(id, Arc::clone(&session));
+        session
+    }
+
+    pub fn get_session(&self, id: &str) -> Option<Arc<SessionState>> {
+        if id == "default" {
+            return Some(Arc::clone(&self.default_session));
+        }
+        self.sessions
+            .lock()
+            .expect("sessions poisoned")
+            .get(id)
+            .cloned()
+    }
+
+    pub fn remove_session(&self, id: &str) -> bool {
+        self.sessions
+            .lock()
+            .expect("sessions poisoned")
+            .remove(id)
+            .is_some()
+    }
+
+    /// Returns all active sessions that should appear in the dashboard:
+    /// registered sessions, plus `default` whenever it has traffic or no other
+    /// sessions are registered.
+    pub fn list_sessions_json(&self) -> Vec<Value> {
+        let reg: Vec<Arc<SessionState>> = self
+            .sessions
+            .lock()
+            .expect("sessions poisoned")
+            .values()
+            .cloned()
+            .collect();
+        let default_reqs = self
+            .default_session
+            .stats
+            .lock()
+            .expect("stats poisoned")
+            .total_requests;
+        let mut out = Vec::with_capacity(reg.len() + 1);
+        if reg.is_empty() || default_reqs > 0 {
+            out.push(self.default_session.summary_json(self.ner_mode_loaded));
+        }
+        for s in reg {
+            out.push(s.summary_json(self.ner_mode_loaded));
+        }
+        out
     }
 
     fn next_req_id(&self) -> String {
@@ -241,11 +345,14 @@ impl Body for ProxyBody {
 }
 
 /// Starts the local proxy listener on `config.bind_addr` and returns the bound
-/// address along with the background server task handle.
-pub async fn start_proxy(config: Config) -> Result<(SocketAddr, JoinHandle<()>), ProxyError> {
+/// address, server task handle, and shared `ProxyState`.
+pub async fn start_proxy_with_state(
+    config: Config,
+) -> Result<(SocketAddr, JoinHandle<()>, Arc<ProxyState>), ProxyError> {
     let listener = TcpListener::bind(config.bind_addr).await?;
     let local_addr = listener.local_addr()?;
     let state = Arc::new(ProxyState::new(config)?);
+    let state_for_task = Arc::clone(&state);
 
     let handle = tokio::spawn(async move {
         loop {
@@ -253,7 +360,7 @@ pub async fn start_proxy(config: Config) -> Result<(SocketAddr, JoinHandle<()>),
                 break;
             };
             let io = TokioIo::new(stream);
-            let state = Arc::clone(&state);
+            let state = Arc::clone(&state_for_task);
 
             tokio::spawn(async move {
                 let svc = service_fn(move |req| {
@@ -265,7 +372,14 @@ pub async fn start_proxy(config: Config) -> Result<(SocketAddr, JoinHandle<()>),
         }
     });
 
-    Ok((local_addr, handle))
+    Ok((local_addr, handle, state))
+}
+
+/// Starts the local proxy listener on `config.bind_addr` and returns the bound
+/// address along with the background server task handle.
+pub async fn start_proxy(config: Config) -> Result<(SocketAddr, JoinHandle<()>), ProxyError> {
+    let (addr, handle, _) = start_proxy_with_state(config).await?;
+    Ok((addr, handle))
 }
 
 /// The dashboard API can switch protection off and lists allowlisted values, so
@@ -289,11 +403,35 @@ fn is_trusted_dashboard_request(headers: &hyper::HeaderMap) -> bool {
     is_local_name && is_same_origin
 }
 
+fn query_param<'a>(query: Option<&'a str>, key: &str) -> Option<&'a str> {
+    query?.split('&').find_map(|pair| {
+        let (k, v) = pair.split_once('=')?;
+        if k == key && !v.is_empty() {
+            Some(v)
+        } else {
+            None
+        }
+    })
+}
+
+/// Splits `/s/<id>/rest` into `(Some(id), "/rest")`.
+fn strip_session_prefix(path_and_query: &str) -> (Option<&str>, &str) {
+    if let Some(after) = path_and_query.strip_prefix("/s/") {
+        if let Some((id, rest)) = after.split_once('/') {
+            let trimmed = if rest.is_empty() { "/" } else { &after[id.len()..] };
+            return (Some(id), trimmed);
+        }
+        return (Some(after), "/");
+    }
+    (None, path_and_query)
+}
+
 async fn handle_dashboard(
     req: Request<Incoming>,
     state: Arc<ProxyState>,
 ) -> Response<ProxyBody> {
     let path = req.uri().path().to_string();
+    let query = req.uri().query().map(str::to_string);
     let method = req.method().clone();
 
     if !is_trusted_dashboard_request(req.headers()) {
@@ -307,14 +445,45 @@ async fn handle_dashboard(
         return resp;
     }
 
+    if method == hyper::Method::DELETE {
+        if let Some(id) = path.strip_prefix("/__blindghost/api/sessions/") {
+            let removed = state.remove_session(id);
+            return json_response(
+                if removed { StatusCode::OK } else { StatusCode::NOT_FOUND },
+                serde_json::json!({ "removed": removed, "id": id }),
+            );
+        }
+    }
+
     match (method, path.as_str()) {
+        (hyper::Method::GET, "/__blindghost/api/sessions") => json_response(
+            StatusCode::OK,
+            serde_json::json!({ "sessions": state.list_sessions_json() }),
+        ),
+        (hyper::Method::POST, "/__blindghost/api/sessions") => {
+            let bytes = collect_body(req.into_body()).await.unwrap_or_default();
+            let label = serde_json::from_slice::<Value>(&bytes)
+                .ok()
+                .and_then(|v| v.get("label").and_then(Value::as_str).map(str::to_string))
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| "session".to_string());
+            let session = state.create_session(label);
+            let mut body = session.summary_json(state.ner_mode_loaded);
+            body["base_url_prefix"] = serde_json::json!(format!("/s/{}", session.id));
+            json_response(StatusCode::CREATED, body)
+        }
         (hyper::Method::GET, "/__blindghost/api/status") => {
-            let vault_len = state.vault.lock().expect("vault poisoned").len();
-            let passthrough = state.passthrough.load(Ordering::Relaxed);
-            let egress_guard = state.egress_guard.load(Ordering::Relaxed);
-            let allowlist = state.allowlist.lock().expect("allowlist poisoned").clone();
-            let (detector_mode, available_modes) = state.detector_status();
-            let body = state.stats.lock().expect("stats poisoned").to_json(
+            let requested = query_param(query.as_deref(), "session");
+            let session = requested
+                .and_then(|id| state.get_session(id))
+                .unwrap_or_else(|| Arc::clone(&state.default_session));
+            let vault_len = session.vault.lock().expect("vault poisoned").len();
+            let passthrough = session.passthrough.load(Ordering::Relaxed);
+            let egress_guard = session.egress_guard.load(Ordering::Relaxed);
+            let allowlist = session.allowlist.lock().expect("allowlist poisoned").clone();
+            let detector_mode = session.detector_mode(state.ner_mode_loaded);
+            let available_modes = state.available_modes();
+            let mut body = session.stats.lock().expect("stats poisoned").to_json(
                 vault_len,
                 passthrough,
                 egress_guard,
@@ -323,35 +492,44 @@ async fn handle_dashboard(
                 &available_modes,
                 state.ner_cached_mode,
             );
+            body["session_id"] = serde_json::json!(session.id);
+            body["session_label"] = serde_json::json!(session.label);
+            body["sessions"] = serde_json::json!(state.list_sessions_json());
             json_response(StatusCode::OK, body)
         }
         (hyper::Method::POST, "/__blindghost/api/detector") => {
             let bytes = collect_body(req.into_body()).await.unwrap_or_default();
             if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                let session = v
+                    .get("session")
+                    .and_then(Value::as_str)
+                    .and_then(|id| state.get_session(id))
+                    .unwrap_or_else(|| Arc::clone(&state.default_session));
                 if let Some(mode) = v.get("mode").and_then(Value::as_str) {
+                    let avail = state.available_modes();
                     match mode {
                         "regex" => {
-                            state.ner_enabled.store(false, Ordering::Relaxed);
-                            let (cur, avail) = state.detector_status();
+                            session.ner_enabled.store(false, Ordering::Relaxed);
+                            let cur = session.detector_mode(state.ner_mode_loaded);
                             return json_response(
                                 StatusCode::OK,
-                                serde_json::json!({ "detector_mode": cur, "available_modes": avail }),
+                                serde_json::json!({ "detector_mode": cur, "available_modes": avail, "session": session.id }),
                             );
                         }
                         "blink" if state.ner_mode_loaded == Some(NerMode::Blink) => {
-                            state.ner_enabled.store(true, Ordering::Relaxed);
-                            let (cur, avail) = state.detector_status();
+                            session.ner_enabled.store(true, Ordering::Relaxed);
+                            let cur = session.detector_mode(state.ner_mode_loaded);
                             return json_response(
                                 StatusCode::OK,
-                                serde_json::json!({ "detector_mode": cur, "available_modes": avail }),
+                                serde_json::json!({ "detector_mode": cur, "available_modes": avail, "session": session.id }),
                             );
                         }
                         "onnx" if state.ner_mode_loaded == Some(NerMode::Standard) => {
-                            state.ner_enabled.store(true, Ordering::Relaxed);
-                            let (cur, avail) = state.detector_status();
+                            session.ner_enabled.store(true, Ordering::Relaxed);
+                            let cur = session.detector_mode(state.ner_mode_loaded);
                             return json_response(
                                 StatusCode::OK,
-                                serde_json::json!({ "detector_mode": cur, "available_modes": avail }),
+                                serde_json::json!({ "detector_mode": cur, "available_modes": avail, "session": session.id }),
                             );
                         }
                         "blink" | "onnx" => {
@@ -372,11 +550,16 @@ async fn handle_dashboard(
         (hyper::Method::POST, "/__blindghost/api/egress_guard") => {
             let bytes = collect_body(req.into_body()).await.unwrap_or_default();
             if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                let session = v
+                    .get("session")
+                    .and_then(Value::as_str)
+                    .and_then(|id| state.get_session(id))
+                    .unwrap_or_else(|| Arc::clone(&state.default_session));
                 if let Some(enabled) = v.get("enabled").and_then(Value::as_bool) {
-                    state.egress_guard.store(enabled, Ordering::Relaxed);
+                    session.egress_guard.store(enabled, Ordering::Relaxed);
                     return json_response(
                         StatusCode::OK,
-                        serde_json::json!({ "egress_guard": enabled }),
+                        serde_json::json!({ "egress_guard": enabled, "session": session.id }),
                     );
                 }
             }
@@ -388,11 +571,16 @@ async fn handle_dashboard(
         (hyper::Method::POST, "/__blindghost/api/passthrough") => {
             let bytes = collect_body(req.into_body()).await.unwrap_or_default();
             if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                let session = v
+                    .get("session")
+                    .and_then(Value::as_str)
+                    .and_then(|id| state.get_session(id))
+                    .unwrap_or_else(|| Arc::clone(&state.default_session));
                 if let Some(pt) = v.get("passthrough").and_then(Value::as_bool) {
-                    state.passthrough.store(pt, Ordering::Relaxed);
+                    session.passthrough.store(pt, Ordering::Relaxed);
                     return json_response(
                         StatusCode::OK,
-                        serde_json::json!({ "passthrough": pt }),
+                        serde_json::json!({ "passthrough": pt, "session": session.id }),
                     );
                 }
             }
@@ -404,9 +592,14 @@ async fn handle_dashboard(
         (hyper::Method::POST, "/__blindghost/api/allowlist") => {
             let bytes = collect_body(req.into_body()).await.unwrap_or_default();
             if let Ok(v) = serde_json::from_slice::<Value>(&bytes) {
+                let session = v
+                    .get("session")
+                    .and_then(Value::as_str)
+                    .and_then(|id| state.get_session(id))
+                    .unwrap_or_else(|| Arc::clone(&state.default_session));
                 let action = v.get("action").and_then(Value::as_str).unwrap_or("");
                 let value = v.get("value").and_then(Value::as_str).unwrap_or("").trim();
-                let mut list = state.allowlist.lock().expect("allowlist poisoned");
+                let mut list = session.allowlist.lock().expect("allowlist poisoned");
                 match action {
                     "add" if !value.is_empty() => {
                         if !list.iter().any(|x| x == value) {
@@ -420,7 +613,7 @@ async fn handle_dashboard(
                 }
                 return json_response(
                     StatusCode::OK,
-                    serde_json::json!({ "allowlist": list.clone() }),
+                    serde_json::json!({ "allowlist": list.clone(), "session": session.id }),
                 );
             }
             json_response(
@@ -534,11 +727,28 @@ async fn forward_request(
     state: Arc<ProxyState>,
 ) -> Result<Response<ProxyBody>, ProxyError> {
     let (parts, incoming_body) = req.into_parts();
-    let path_and_query = parts
+    let raw_path_and_query = parts
         .uri
         .path_and_query()
         .map(|pq| pq.as_str())
         .unwrap_or("/");
+
+    let (session_id_opt, path_and_query) = strip_session_prefix(raw_path_and_query);
+    let session = match session_id_opt {
+        Some(id) => match state.get_session(id) {
+            Some(s) => s,
+            None => {
+                return Ok(json_response(
+                    StatusCode::NOT_FOUND,
+                    serde_json::json!({
+                        "error": "blindghost_unknown_session",
+                        "message": format!("unknown or expired session '{id}'"),
+                    }),
+                ));
+            }
+        },
+        None => Arc::clone(&state.default_session),
+    };
 
     let (upstream_base, forwarded_path) = resolve_upstream(&state.config, path_and_query);
     let upstream_uri: Uri = upstream_base
@@ -564,7 +774,7 @@ async fn forward_request(
     };
     let mut body_bytes = collect_body(incoming_body).await?;
     let mut modified = false;
-    let passthrough = state.passthrough.load(Ordering::Relaxed);
+    let passthrough = session.passthrough.load(Ordering::Relaxed);
     let mut scrub_report = ScrubReport::default();
     let scrub_start = Instant::now();
 
@@ -572,7 +782,7 @@ async fn forward_request(
     if !body_bytes.is_empty() && !passthrough {
         if let Some(enc) = parts.headers.get(CONTENT_ENCODING) {
             let val = enc.to_str().unwrap_or("<binary>").to_string();
-            state
+            session
                 .stats
                 .lock()
                 .expect("stats poisoned")
@@ -586,7 +796,7 @@ async fn forward_request(
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
         if !content_type.to_ascii_lowercase().contains("application/json") {
-            state
+            session
                 .stats
                 .lock()
                 .expect("stats poisoned")
@@ -601,7 +811,7 @@ async fn forward_request(
         }
 
         let mut json: Value = serde_json::from_slice(&body_bytes).map_err(|_| {
-            state
+            session
                 .stats
                 .lock()
                 .expect("stats poisoned")
@@ -609,10 +819,15 @@ async fn forward_request(
             ProxyError::InvalidJsonRequestBlocked
         })?;
 
-        let allowlist = state.allowlist.lock().expect("allowlist poisoned").clone();
+        let allowlist = session.allowlist.lock().expect("allowlist poisoned").clone();
         scrub_report = {
-            let mut vault = state.vault.lock().expect("vault mutex poisoned");
-            scrub_json_payload_with_allowlist(&mut json, state.active_detector(), &mut vault, &allowlist)
+            let mut vault = session.vault.lock().expect("vault mutex poisoned");
+            scrub_json_payload_with_allowlist(
+                &mut json,
+                state.active_detector_for(&session),
+                &mut vault,
+                &allowlist,
+            )
         };
         if !scrub_report.is_empty() {
             body_bytes =
@@ -621,7 +836,7 @@ async fn forward_request(
         }
     }
 
-    state.stats.lock().expect("stats poisoned").record_forwarded(
+    session.stats.lock().expect("stats poisoned").record_forwarded(
         req_id.clone(),
         provider_name,
         forwarded_path,
@@ -684,8 +899,8 @@ async fn forward_request(
     if is_sse {
         // Live streaming: rehydrate each incoming chunk immediately without buffering the whole reply.
         let (tx, rx) = mpsc::channel::<Result<Frame<Bytes>, Infallible>>(32);
-        let vault_arc = Arc::clone(&state.vault);
-        let egress_guard = state.egress_guard.load(Ordering::Relaxed);
+        let vault_arc = Arc::clone(&session.vault);
+        let egress_guard = session.egress_guard.load(Ordering::Relaxed);
 
         tokio::spawn(async move {
             let mut rehydrator = StreamRehydrator::with_egress_guard(req_id, egress_guard);
@@ -721,9 +936,9 @@ async fn forward_request(
 
         if is_json_resp && !resp_bytes.is_empty() {
             if let Ok(mut json) = serde_json::from_slice::<Value>(&resp_bytes) {
-                let egress_guard = state.egress_guard.load(Ordering::Relaxed);
+                let egress_guard = session.egress_guard.load(Ordering::Relaxed);
                 {
-                    let vault = state.vault.lock().expect("vault mutex poisoned");
+                    let vault = session.vault.lock().expect("vault mutex poisoned");
                     crate::tool_calls::rehydrate_json_strings_with_guard(&mut json, &vault, egress_guard);
                 }
                 if let Ok(serialized) = serde_json::to_vec(&json) {

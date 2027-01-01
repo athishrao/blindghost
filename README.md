@@ -50,7 +50,7 @@ blindghost agy
 blindghost proxy --bind 127.0.0.1:8787
 ```
 
-When running, open **`http://127.0.0.1:8787/__blindghost/`** for the local dashboard (if port `8787` is already in use, Blindghost falls back to an ephemeral port and prints the URL). It shows request counts, entities caught by rule, latency, blocked requests (**zero raw secrets logged**), and the active detector engine pill (`regex` / `blink · ANE` / `onnx · CPU`), plus live controls to **switch detector engines**, **pause/resume scrubbing**, toggle the **tool-call egress guard**, or **allowlist exact values** for the current session.
+When running, open **`http://127.0.0.1:8787/__blindghost/`** for the local dashboard. Multiple concurrent sessions (`blindghost claude`, `codex`, `agy`) attach to the same daemon and share one unified dashboard—each with its own isolated in-memory vault wiped on exit. (If port `8787` is used by another app, Blindghost falls back to an ephemeral port and prints the URL.) It shows request counts, entities caught by rule, latency, blocked requests (**zero raw secrets logged**), and the active detector engine pill (`regex` / `blink · ANE` / `onnx · CPU`), plus live controls to **switch detector engines**, **pause/resume scrubbing**, toggle the **tool-call egress guard**, or **allowlist exact values** for the current session.
 
 To scan a repo for secrets covered by active rules (without printing raw values) or run synthetic probes through the real proxy:
 
