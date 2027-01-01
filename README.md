@@ -17,6 +17,10 @@ Blindghost is a single-binary Rust local proxy that sits in front of **Claude Co
 
 Detection is best-effort, not a guarantee. See [Known Limitations](#known-limitations).
 
+<p align="center">
+  <img src="site/assets/demo.gif" alt="Blindghost demo: outbound secret scrubbing, split SSE rehydration, and tool-call egress guard" width="840" />
+</p>
+
 ## Quickstart
 
 ### Homebrew (macOS & Linux)
