@@ -36,6 +36,7 @@ use crate::dashboard::{
 };
 use crate::detect::ner::{load_ner_backend_with_mode, NerError, NerMode};
 use crate::detect::Detector;
+use crate::model::inspect_local_models;
 use crate::scrub::{scrub_json_payload_with_allowlist, ScrubReport};
 use crate::sse::StreamRehydrator;
 use crate::vault::Vault;
@@ -81,6 +82,7 @@ pub struct ProxyState {
     pub detector_ner: Option<Detector>,
     pub ner_mode_loaded: Option<NerMode>,
     pub ner_enabled: AtomicBool,
+    pub ner_cached_mode: Option<&'static str>,
     pub vault: Arc<Mutex<Vault>>,
     pub stats: Mutex<SessionStats>,
     pub allowlist: Mutex<Vec<String>>,
@@ -105,6 +107,14 @@ impl ProxyState {
             (None, None)
         };
         let ner_enabled = AtomicBool::new(ner_mode_loaded.is_some());
+        let local_models = inspect_local_models();
+        let ner_cached_mode = if local_models.blink_ready && local_models.has_ane {
+            Some("blink")
+        } else if local_models.onnx_ready {
+            Some("onnx")
+        } else {
+            None
+        };
 
         let mut root_store = RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
@@ -121,6 +131,7 @@ impl ProxyState {
             detector_ner,
             ner_mode_loaded,
             ner_enabled,
+            ner_cached_mode,
             vault: Arc::new(Mutex::new(Vault::new())),
             stats: Mutex::new(SessionStats::default()),
             allowlist: Mutex::new(Vec::new()),
@@ -310,6 +321,7 @@ async fn handle_dashboard(
                 &allowlist,
                 detector_mode,
                 &available_modes,
+                state.ner_cached_mode,
             );
             json_response(StatusCode::OK, body)
         }

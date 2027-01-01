@@ -101,6 +101,7 @@ impl SessionStats {
         allowlist: &[String],
         detector_mode: &str,
         available_modes: &[&str],
+        ner_cached_mode: Option<&str>,
     ) -> Value {
         let recent: Vec<Value> = self
             .recent
@@ -128,6 +129,7 @@ impl SessionStats {
             "egress_guard": egress_guard,
             "detector_mode": detector_mode,
             "available_modes": available_modes,
+            "ner_cached_mode": ner_cached_mode,
             "allowlist_count": allowlist.len(),
             "allowlist": allowlist,
             "counts_by_rule": self.counts_by_rule,
@@ -260,6 +262,11 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
     .b-passthrough { background: rgba(245,185,66,.16); color: var(--amber); }
     .b-blocked { background: rgba(255,92,114,.16); color: var(--red); }
     .muted { color: var(--muted); font-size: 0.85rem; }
+    .muted { color: var(--muted); font-size: 0.85rem; }
+    .banner { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 0.75rem 1rem; padding: 0.8rem 1rem; border-radius: var(--radius); border: 1px solid rgba(37,117,255,.35); background: var(--accent-dim); font-size: 0.86rem; }
+    .banner[hidden] { display: none; }
+    .banner code { font-family: var(--mono); background: #111117; border: 1px solid var(--border); padding: 0.15rem 0.45rem; border-radius: 6px; font-size: 0.8rem; color: #e8e9f2; }
+    .banner-actions { display: flex; align-items: center; gap: 0.45rem; }
     @media (max-width: 820px) { .grid { grid-template-columns: repeat(2, 1fr); } }
   </style>
 </head>
@@ -277,6 +284,14 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
   </header>
 
   <main>
+    <div class="banner" id="ner-banner" hidden>
+      <span id="ner-banner-text">Regex-only mode (free-text names &amp; addresses need the local NER model).</span>
+      <div class="banner-actions">
+        <code id="ner-banner-cmd">blindghost model pull</code>
+        <button class="btn" type="button" id="ner-banner-copy">Copy</button>
+        <button class="btn" type="button" id="ner-banner-dismiss" aria-label="Dismiss">&times;</button>
+      </div>
+    </div>
     <section class="grid">
       <div class="card"><div class="label">Requests</div><div class="value" id="stat-req">0</div></div>
       <div class="card"><div class="label">Replaced</div><div class="value mint" id="stat-rep">0</div></div>
@@ -343,6 +358,7 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
       }
     }
 
+    let nerBannerDismissed = false;
     async function refresh() {
       try {
         const res = await fetch('/__blindghost/api/status', { signal: AbortSignal.timeout(3000) });
@@ -400,6 +416,21 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
         const missing = ['blink', 'onnx'].filter(m => !avail.has(m)).map(m => modeLabels[m]);
         el('engine-note').hidden = !missing.length;
         el('engine-note').textContent = missing.join(' and ') + ' not loaded. Start with --ner-model <dir> to enable a local model.';
+
+        const banner = el('ner-banner');
+        const nerLoaded = avail.has('blink') || avail.has('onnx');
+        if (!nerLoaded && !nerBannerDismissed) {
+          banner.hidden = false;
+          if (d.ner_cached_mode) {
+            el('ner-banner-text').textContent = 'Local NER model (' + d.ner_cached_mode + ') is cached, but this session is regex-only. Restart with:';
+            el('ner-banner-cmd').textContent = 'blindghost claude --ner-mode ' + d.ner_cached_mode;
+          } else {
+            el('ner-banner-text').textContent = 'Regex-only mode (free-text names & addresses need local NER):';
+            el('ner-banner-cmd').textContent = 'blindghost model pull';
+          }
+        } else {
+          banner.hidden = true;
+        }
 
         const allow = el('allow-list');
         render(allow, d.allowlist.length
@@ -488,6 +519,23 @@ const DASHBOARD_HTML: &str = r#"<!doctype html>
       if (!v) return;
       input.value = '';
       updateAllow('add', v);
+    };
+
+    el('ner-banner-dismiss').onclick = () => {
+      nerBannerDismissed = true;
+      el('ner-banner').hidden = true;
+    };
+
+    el('ner-banner-copy').onclick = async () => {
+      const btn = el('ner-banner-copy');
+      const text = el('ner-banner-cmd').textContent;
+      try {
+        await navigator.clipboard.writeText(text);
+        btn.textContent = 'Copied';
+        setTimeout(() => { btn.textContent = 'Copy'; }, 1400);
+      } catch {
+        btn.textContent = 'Copy failed';
+      }
     };
 
     refresh();

@@ -14,7 +14,7 @@ use blindghost::model::{
 use blindghost::proxy::start_proxy;
 use blindghost::scan::scan_path;
 use blindghost::selftest::run_proxy_self_test;
-use blindghost::wrapper::{run_agent, AgentKind};
+use blindghost::wrapper::{run_agent_with_options, AgentKind};
 use clap::{Parser, Subcommand, ValueEnum};
 
 #[derive(Debug, Clone, Copy, ValueEnum, Default)]
@@ -71,6 +71,9 @@ enum Commands {
         ner_model: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = CliNerMode::Auto)]
         ner_mode: CliNerMode,
+        /// Open the local dashboard in your default browser on launch
+        #[arg(long)]
+        open: bool,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -82,6 +85,9 @@ enum Commands {
         ner_model: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = CliNerMode::Auto)]
         ner_mode: CliNerMode,
+        /// Open the local dashboard in your default browser on launch
+        #[arg(long)]
+        open: bool,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -93,6 +99,9 @@ enum Commands {
         ner_model: Option<PathBuf>,
         #[arg(long, value_enum, default_value_t = CliNerMode::Auto)]
         ner_mode: CliNerMode,
+        /// Open the local dashboard in your default browser on launch
+        #[arg(long)]
+        open: bool,
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
@@ -195,6 +204,7 @@ async fn main() -> ExitCode {
             anthropic_upstream,
             ner_model,
             ner_mode,
+            open,
             args,
         } => {
             let cfg = Config {
@@ -203,7 +213,7 @@ async fn main() -> ExitCode {
                 ner_mode: ner_mode.into(),
                 ..Config::default()
             };
-            match run_agent(AgentKind::Claude, cfg, &args).await {
+            match run_agent_with_options(AgentKind::Claude, cfg, &args, open).await {
                 Ok(code) => code,
                 Err(err) => {
                     eprintln!("blindghost claude error: {err}");
@@ -215,6 +225,7 @@ async fn main() -> ExitCode {
             openai_upstream,
             ner_model,
             ner_mode,
+            open,
             args,
         } => {
             let cfg = Config {
@@ -223,7 +234,7 @@ async fn main() -> ExitCode {
                 ner_mode: ner_mode.into(),
                 ..Config::default()
             };
-            match run_agent(AgentKind::Codex, cfg, &args).await {
+            match run_agent_with_options(AgentKind::Codex, cfg, &args, open).await {
                 Ok(code) => code,
                 Err(err) => {
                     eprintln!("blindghost codex error: {err}");
@@ -235,6 +246,7 @@ async fn main() -> ExitCode {
             gemini_upstream,
             ner_model,
             ner_mode,
+            open,
             args,
         } => {
             let cfg = Config {
@@ -243,7 +255,7 @@ async fn main() -> ExitCode {
                 ner_mode: ner_mode.into(),
                 ..Config::default()
             };
-            match run_agent(AgentKind::Agy, cfg, &args).await {
+            match run_agent_with_options(AgentKind::Agy, cfg, &args, open).await {
                 Ok(code) => code,
                 Err(err) => {
                     eprintln!("blindghost agy error: {err}");
