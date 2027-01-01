@@ -46,6 +46,11 @@ blindghost codex
 blindghost agy
 # Add --open to launch the dashboard in your browser automatically
 
+# Optional: add to ~/.zshrc so plain `claude` / `codex` (including `--resume`) always stay protected
+alias claude='blindghost claude'
+alias codex='blindghost codex'
+# Skip the alias for one session with: command claude
+
 # Or run standalone with the local dashboard
 blindghost proxy --bind 127.0.0.1:8787
 ```

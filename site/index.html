@@ -100,6 +100,18 @@ API_KEY = os.environ["API_KEY"]</pre>
       </table>
     </div>
     <p class="note">Streaming rehydration adds 40.7 µs p50 (20 SSE deltas) and 468.0 µs p50 on a 250 KB tool call.<br>Fine-tuned model caught 9/9 review cases (98.1% char precision / recall on target labels, Nemotron in-distribution).</p>
+    <aside class="haunt-tip">
+      <div class="haunt-copy">
+        <span class="haunt-badge">Lazy mode · Muscle memory</span>
+        <h3>Let your shell haunt <code>claude</code> for you</h3>
+        <p>Add these two lines to <code>~/.zshrc</code> and plain <code>claude --resume …</code> stays blindfolded—isolated vault per terminal, wiped on exit.<br>To skip the alias for one session, run <code>command claude</code>.</p>
+      </div>
+      <div class="code">
+        <pre id="cmd-alias" tabindex="0">alias claude='blindghost claude'
+alias codex='blindghost codex'</pre>
+        <button type="button" data-copy="cmd-alias">Copy</button>
+      </div>
+    </aside>
   </section>
 
   <section id="faq">
@@ -131,6 +143,12 @@ blindghost claude
 blindghost codex
 blindghost agy</pre>
     <button type="button" data-copy="cmd-brew">Copy</button>
+  </div>
+  <p class="modal-label">Make it automatic (~/.zshrc)</p>
+  <div class="code">
+    <pre id="cmd-modal-alias" tabindex="0">alias claude='blindghost claude'
+alias codex='blindghost codex'</pre>
+    <button type="button" data-copy="cmd-modal-alias">Copy</button>
   </div>
   <p class="modal-label">Build from source</p>
   <div class="code">
